@@ -1,0 +1,10 @@
+# Build & Package artifacts
+.build/
+.swiftpm/
+MomentumGlass.app/
+*.xcodeproj/
+*.xcworkspace/
+
+# macOS system files
+.DS_Store
+._*

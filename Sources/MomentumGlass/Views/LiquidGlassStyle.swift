@@ -552,10 +552,11 @@ struct LiquidProgressBar: View {
     }
 }
 
-/// 小阶段微光分段条（支持「差一格就满」呼吸空槽 + 悬停 +1 预填满诱惑）
+/// 小阶段微光分段条（支持按步长分组显示 +「差一格就满」呼吸空槽 + 悬停 +1 预填满诱惑）
 struct StageSegmentBar: View {
     let stageCount: Int
     let stageSize: Int
+    let stepSize: Int
     let theme: GoalTheme
     let isAlmostFull: Bool
     let isPreviewingFill: Bool
@@ -565,22 +566,48 @@ struct StageSegmentBar: View {
     init(
         stageCount: Int,
         stageSize: Int,
+        stepSize: Int = 1,
         theme: GoalTheme,
         isAlmostFull: Bool = false,
         isPreviewingFill: Bool = false
     ) {
         self.stageCount = stageCount
         self.stageSize = stageSize
+        self.stepSize = max(1, stepSize)
         self.theme = theme
         self.isAlmostFull = isAlmostFull
         self.isPreviewingFill = isPreviewingFill
     }
 
-    var body: some View {
+    /// 当 stageSize 能按 stepSize 整除且组数 <= 12 时，按“组”渲染分段（例如 +5 一组、15 个一阶 → 3 格）
+    private var displaySegmentTotal: Int {
         if stageSize <= 12 {
+            return max(1, stageSize)
+        }
+        if stepSize > 1 && stageSize % stepSize == 0 && (stageSize / stepSize) <= 12 {
+            return stageSize / stepSize
+        }
+        return stageSize
+    }
+
+    private var displayFilledCount: Int {
+        if stageSize <= 12 {
+            return stageCount
+        }
+        if stepSize > 1 && stageSize % stepSize == 0 && (stageSize / stepSize) <= 12 {
+            return stageCount / stepSize
+        }
+        return stageCount
+    }
+
+    var body: some View {
+        let segTotal = displaySegmentTotal
+        let segFilled = displayFilledCount
+
+        if segTotal <= 12 {
             HStack(spacing: 4) {
-                ForEach(0..<stageSize, id: \.self) { index in
-                    let isFilled = index < stageCount
+                ForEach(0..<segTotal, id: \.self) { index in
+                    let isFilled = index < segFilled
                     let isFinalTargetSlot = isAlmostFull && !isFilled
 
                     Capsule(style: .continuous)
@@ -605,7 +632,7 @@ struct StageSegmentBar: View {
                             radius: isPreviewingFill && isFinalTargetSlot ? 5 : (isAlmostFull ? 3 : 0)
                         )
                         .scaleEffect(y: slotScaleY(isFilled: isFilled, isFinalTargetSlot: isFinalTargetSlot))
-                        .animation(.spring(response: 0.26, dampingFraction: 0.68), value: stageCount)
+                        .animation(.spring(response: 0.26, dampingFraction: 0.68), value: segFilled)
                         .animation(.spring(response: 0.22, dampingFraction: 0.66), value: isPreviewingFill)
                 }
             }

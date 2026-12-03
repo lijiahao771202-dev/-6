@@ -994,6 +994,7 @@ private struct GoalRowCard: View {
                     StageSegmentBar(
                         stageCount: goal.stageCount,
                         stageSize: goal.stageSize,
+                        stepSize: goal.stepSize,
                         theme: goal.theme,
                         isAlmostFull: isAlmostFull,
                         isPreviewingFill: isPlusHovering

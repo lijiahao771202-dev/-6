@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct DesktopWidgetView: View {
     @ObservedObject var store: GoalStore
@@ -8,6 +9,8 @@ struct DesktopWidgetView: View {
     @State private var hideTopBarWorkItem: DispatchWorkItem?
     @State private var isPillQuickCheckHovering = false
     @State private var pillAlmostFullPulse = false
+    @State private var draggingGoalID: UUID?
+    @State private var draggingGroupID: UUID?
 
     private var isMini: Bool {
         instance.shouldRenderAsMiniPill
@@ -126,8 +129,8 @@ struct DesktopWidgetView: View {
             || (pinnedGroup == nil && store.displayMode == .todos)
     }
 
-    /// 计算当前 Todo 灵动胶囊的焦点可执行任务（优先即将到点的提醒 > 置顶/首个未完成任务的下一个子任务）
-    private func currentTodoFocusTarget() -> (todo: TodoItem, subtask: TodoSubtask?, reminderDate: Date?)? {
+    /// 计算当前 Todo 灵动胶囊的焦点可执行任务（支持无限嵌套子任务：自动钻取最深层下一步及其直接上级名称）
+    private func currentTodoFocusTarget() -> (todo: TodoItem, subtask: TodoSubtask?, parentTitle: String?, reminderDate: Date?)? {
         let candidates: [TodoItem]
         if let todo = pinnedTodo {
             candidates = todo.isCompleted ? [] : [todo]
@@ -136,35 +139,39 @@ struct DesktopWidgetView: View {
         }
         guard !candidates.isEmpty else { return nil }
 
-        // 1. 优先展示设有定时提醒且最早到点的子任务/待办
-        var earliestReminder: (todo: TodoItem, sub: TodoSubtask?, date: Date)?
+        // 1. 优先展示设有定时提醒且最早到点的任意层级子任务/待办
+        var earliestReminder: (todo: TodoItem, sub: TodoSubtask?, parentTitle: String?, date: Date)?
         for t in candidates {
-            for s in t.subtasks where !s.isCompleted {
-                if let at = s.remindAt {
+            for entry in t.allUnfinishedSubtasks() {
+                if let at = entry.subtask.remindAt {
                     if earliestReminder == nil || at < earliestReminder!.date {
-                        earliestReminder = (t, s, at)
+                        earliestReminder = (t, entry.subtask, entry.parentTitle, at)
                     }
                 }
             }
             if let at = t.remindAt {
                 if earliestReminder == nil || at < earliestReminder!.date {
-                    earliestReminder = (t, t.nextUnfinishedSubtask, at)
+                    let deep = t.nextActionableSubtaskWithParent
+                    earliestReminder = (t, deep?.subtask, deep?.parentTitle, at)
                 }
             }
         }
         if let rem = earliestReminder {
-            return (rem.todo, rem.sub, rem.date)
+            return (rem.todo, rem.sub, rem.parentTitle, rem.date)
         }
 
-        // 2. 否则聚焦当前分类下第一条待办（有子任务则直指下一个子任务）
+        // 2. 否则聚焦当前分类下第一条待办（有嵌套子任务则直指最深层下一步及其直接上级）
         let first = candidates[0]
-        return (first, first.nextUnfinishedSubtask, nil)
+        if let deep = first.nextActionableSubtaskWithParent {
+            return (first, deep.subtask, deep.parentTitle, nil)
+        }
+        return (first, nil, nil, nil)
     }
 
     private var todoPillProgressInfo: (done: Int, total: Int, progress: Double, remaining: Int) {
         if let todo = pinnedTodo {
             if todo.hasSubtasks {
-                return (todo.completedSubtaskCount, todo.subtasks.count, todo.subtaskProgress, todo.remainingSubtaskCount)
+                return (todo.completedSubtaskCount, todo.totalSubtaskLeafCount, todo.subtaskProgress, todo.remainingSubtaskCount)
             }
             return (todo.isCompleted ? 1 : 0, 1, todo.isCompleted ? 1.0 : 0.0, todo.isCompleted ? 0 : 1)
         }
@@ -204,11 +211,16 @@ struct DesktopWidgetView: View {
             return store.activeGoal?.icon ?? "sparkles"
         }()
         let mainTitle: String = {
-            if let todo = pinnedTodo { return todo.title }
+            if let todo = pinnedTodo {
+                if let focus = focusTarget, let directParent = focus.parentTitle, focus.subtask != nil {
+                    return directParent
+                }
+                return todo.title
+            }
             if isTodoSurface {
-                // 若焦点是子任务，顶部主标题直接显示它的上级任务（如「开题报告」），避免只看子任务不知归属谁！
+                // 若焦点是子任务（或嵌套子任务），顶部主标题直接显示它的直接上级任务名！
                 if let focus = focusTarget, focus.subtask != nil {
-                    return focus.todo.title
+                    return focus.parentTitle ?? focus.todo.title
                 }
                 if let cat = activeTodoCategoryInFilter { return cat.name }
                 if effectiveTodoFilter == .uncategorized { return "未分类" }
@@ -388,7 +400,7 @@ struct DesktopWidgetView: View {
     /// 智能计算胶囊最有激励感的一句实时副标题（支持 2 分钟冲刺、Snooze 约定、Todo 焦点子任务/提醒倒计时、临门一脚）
     private func smartPillSubtitle(
         targetGroup: GoalGroup?,
-        focusTarget: (todo: TodoItem, subtask: TodoSubtask?, reminderDate: Date?)?,
+        focusTarget: (todo: TodoItem, subtask: TodoSubtask?, parentTitle: String?, reminderDate: Date?)?,
         todoStats: (done: Int, total: Int, progress: Double, remaining: Int)
     ) -> String {
         if store.isMicroSprintActive {
@@ -771,6 +783,36 @@ struct DesktopWidgetView: View {
                         store.selectGroup(group.id)
                         store.displayMode = .focusGroup
                     }
+                    .opacity(draggingGroupID == group.id ? 0.50 : 1.0)
+                    .onDrag {
+                        draggingGoalID = nil
+                        draggingGroupID = group.id
+                        return NSItemProvider(object: group.id.uuidString as NSString)
+                    }
+                    .onDrop(
+                        of: [UTType.plainText],
+                        delegate: GroupSectionDropDelegate(
+                            targetGroupID: group.id,
+                            draggingGroupID: $draggingGroupID,
+                            draggingGoalID: $draggingGoalID,
+                            onMoveGroup: { fromID, toID in
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                                    store.moveGroup(fromID: fromID, toID: toID)
+                                }
+                            },
+                            onDropGoalIntoGroup: { goalID, groupID in
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                                    store.moveGoalToGroup(goalID: goalID, targetGroupID: groupID)
+                                }
+                            }
+                        )
+                    )
+                    .onHover { _ in
+                        if NSEvent.pressedMouseButtons == 0 && (draggingGroupID != nil || draggingGoalID != nil) {
+                            draggingGroupID = nil
+                            draggingGoalID = nil
+                        }
+                    }
                 }
 
                 if !store.standaloneGoals.isEmpty {
@@ -783,6 +825,29 @@ struct DesktopWidgetView: View {
                     }
                     ForEach(store.standaloneGoals) { goal in
                         GoalRowCard(goal: goal, store: store)
+                            .opacity(draggingGoalID == goal.id ? 0.50 : 1.0)
+                            .onDrag {
+                                draggingGroupID = nil
+                                draggingGoalID = goal.id
+                                return NSItemProvider(object: goal.id.uuidString as NSString)
+                            }
+                            .onDrop(
+                                of: [UTType.plainText],
+                                delegate: GoalReorderDropDelegate(
+                                    targetID: goal.id,
+                                    draggingID: $draggingGoalID,
+                                    onMove: { fromID, toID in
+                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                                            store.moveGoal(fromID: fromID, toID: toID)
+                                        }
+                                    }
+                                )
+                            )
+                            .onHover { _ in
+                                if NSEvent.pressedMouseButtons == 0 && draggingGoalID != nil {
+                                    draggingGoalID = nil
+                                }
+                            }
                     }
                 }
             }
@@ -798,15 +863,90 @@ struct DesktopWidgetView: View {
                 ForEach(store.groups) { group in
                     VStack(alignment: .leading, spacing: 7) {
                         GroupMiniSectionHeader(group: group, store: store)
+                            .opacity(draggingGroupID == group.id ? 0.50 : 1.0)
+                            .onDrag {
+                                draggingGoalID = nil
+                                draggingGroupID = group.id
+                                return NSItemProvider(object: group.id.uuidString as NSString)
+                            }
+                            .onDrop(
+                                of: [UTType.plainText],
+                                delegate: GroupSectionDropDelegate(
+                                    targetGroupID: group.id,
+                                    draggingGroupID: $draggingGroupID,
+                                    draggingGoalID: $draggingGoalID,
+                                    onMoveGroup: { fromID, toID in
+                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                                            store.moveGroup(fromID: fromID, toID: toID)
+                                        }
+                                    },
+                                    onDropGoalIntoGroup: { goalID, groupID in
+                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                                            store.moveGoalToGroup(goalID: goalID, targetGroupID: groupID)
+                                        }
+                                    }
+                                )
+                            )
+                            .onHover { _ in
+                                if NSEvent.pressedMouseButtons == 0 && (draggingGroupID != nil || draggingGoalID != nil) {
+                                    draggingGroupID = nil
+                                    draggingGoalID = nil
+                                }
+                            }
+
                         let children = store.childGoals(of: group.id)
                         if children.isEmpty {
-                            Text("暂无子目标")
+                            Text("暂无子目标（可拖入目标卡片）")
                                 .font(.system(size: 11, design: .rounded))
                                 .foregroundStyle(.tertiary)
                                 .padding(.leading, 4)
+                                .padding(.vertical, 4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                                .onDrop(
+                                    of: [UTType.plainText],
+                                    delegate: GroupSectionDropDelegate(
+                                        targetGroupID: group.id,
+                                        draggingGroupID: $draggingGroupID,
+                                        draggingGoalID: $draggingGoalID,
+                                        onMoveGroup: { fromID, toID in
+                                            withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                                                store.moveGroup(fromID: fromID, toID: toID)
+                                            }
+                                        },
+                                        onDropGoalIntoGroup: { goalID, groupID in
+                                            withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                                                store.moveGoalToGroup(goalID: goalID, targetGroupID: groupID)
+                                            }
+                                        }
+                                    )
+                                )
                         } else {
                             ForEach(children) { goal in
                                 GoalRowCard(goal: goal, store: store)
+                                    .opacity(draggingGoalID == goal.id ? 0.50 : 1.0)
+                                    .onDrag {
+                                        draggingGroupID = nil
+                                        draggingGoalID = goal.id
+                                        return NSItemProvider(object: goal.id.uuidString as NSString)
+                                    }
+                                    .onDrop(
+                                        of: [UTType.plainText],
+                                        delegate: GoalReorderDropDelegate(
+                                            targetID: goal.id,
+                                            draggingID: $draggingGoalID,
+                                            onMove: { fromID, toID in
+                                                withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                                                    store.moveGoal(fromID: fromID, toID: toID)
+                                                }
+                                            }
+                                        )
+                                    )
+                                    .onHover { _ in
+                                        if NSEvent.pressedMouseButtons == 0 && draggingGoalID != nil {
+                                            draggingGoalID = nil
+                                        }
+                                    }
                             }
                         }
                     }
@@ -822,6 +962,29 @@ struct DesktopWidgetView: View {
                         }
                         ForEach(store.standaloneGoals) { goal in
                             GoalRowCard(goal: goal, store: store)
+                                .opacity(draggingGoalID == goal.id ? 0.50 : 1.0)
+                                .onDrag {
+                                    draggingGroupID = nil
+                                    draggingGoalID = goal.id
+                                    return NSItemProvider(object: goal.id.uuidString as NSString)
+                                }
+                                .onDrop(
+                                    of: [UTType.plainText],
+                                    delegate: GoalReorderDropDelegate(
+                                        targetID: goal.id,
+                                        draggingID: $draggingGoalID,
+                                        onMove: { fromID, toID in
+                                            withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                                                store.moveGoal(fromID: fromID, toID: toID)
+                                            }
+                                        }
+                                    )
+                                )
+                                .onHover { _ in
+                                    if NSEvent.pressedMouseButtons == 0 && draggingGoalID != nil {
+                                        draggingGoalID = nil
+                                    }
+                                }
                         }
                     }
                 }
@@ -830,7 +993,7 @@ struct DesktopWidgetView: View {
     }
 }
 
-/// 100% 无滚动条的目标列表：仅在溢出时轻柔提示 2.4 秒后自动淡出消失
+/// 100% 无滚动条的目标列表：支持拖拽换序，仅在溢出时轻柔提示 2.4 秒后自动淡出消失
 private struct CleanGoalScrollList: View {
     let goals: [GoalItem]
     @ObservedObject var store: GoalStore
@@ -838,6 +1001,7 @@ private struct CleanGoalScrollList: View {
     @State private var showHint = false
     @State private var hideHintWorkItem: DispatchWorkItem?
     @State private var lastHiddenCount = 0
+    @State private var draggingGoalID: UUID?
 
     var body: some View {
         GeometryReader { geo in
@@ -850,6 +1014,28 @@ private struct CleanGoalScrollList: View {
                     VStack(spacing: 8) {
                         ForEach(goals) { goal in
                             GoalRowCard(goal: goal, store: store)
+                                .opacity(draggingGoalID == goal.id ? 0.50 : 1.0)
+                                .onDrag {
+                                    draggingGoalID = goal.id
+                                    return NSItemProvider(object: goal.id.uuidString as NSString)
+                                }
+                                .onDrop(
+                                    of: [UTType.plainText],
+                                    delegate: GoalReorderDropDelegate(
+                                        targetID: goal.id,
+                                        draggingID: $draggingGoalID,
+                                        onMove: { fromID, toID in
+                                            withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                                                store.moveGoal(fromID: fromID, toID: toID)
+                                            }
+                                        }
+                                    )
+                                )
+                                .onHover { _ in
+                                    if NSEvent.pressedMouseButtons == 0 && draggingGoalID != nil {
+                                        draggingGoalID = nil
+                                    }
+                                }
                         }
                     }
                     .padding(.bottom, 4)
@@ -1502,5 +1688,65 @@ private struct StageRankBadge: View {
         case "diamond.fill": return Color(red: 0.42, green: 0.78, blue: 1.0)
         default: return Color(red: 1.0, green: 0.76, blue: 0.12)
         }
+    }
+}
+
+// MARK: - 目标模式拖拽换序 DropDelegate（支持目标卡片 & 上位大目标实时重排）
+
+private struct GoalReorderDropDelegate: DropDelegate {
+    let targetID: UUID
+    @Binding var draggingID: UUID?
+    let onMove: (UUID, UUID) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        draggingID != nil
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard let fromID = draggingID, fromID != targetID else { return }
+        onMove(fromID, targetID)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard draggingID != nil else { return DropProposal(operation: .forbidden) }
+        return DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingID = nil
+        return true
+    }
+}
+
+private struct GroupSectionDropDelegate: DropDelegate {
+    let targetGroupID: UUID
+    @Binding var draggingGroupID: UUID?
+    @Binding var draggingGoalID: UUID?
+    let onMoveGroup: (UUID, UUID) -> Void
+    let onDropGoalIntoGroup: (UUID, UUID) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        draggingGroupID != nil || draggingGoalID != nil
+    }
+
+    func dropEntered(info: DropInfo) {
+        if let fromGroupID = draggingGroupID, fromGroupID != targetGroupID {
+            onMoveGroup(fromGroupID, targetGroupID)
+        } else if let goalID = draggingGoalID {
+            onDropGoalIntoGroup(goalID, targetGroupID)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard draggingGroupID != nil || draggingGoalID != nil else {
+            return DropProposal(operation: .forbidden)
+        }
+        return DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingGroupID = nil
+        draggingGoalID = nil
+        return true
     }
 }

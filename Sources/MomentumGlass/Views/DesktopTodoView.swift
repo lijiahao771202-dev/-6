@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 桌面组件「待办」Tab 与「今日待办独立窗」共用视图（待办专属分类 + 可折叠速记框 + 单任务独立成窗 + 子任务智能提醒）
 struct DesktopTodoView: View {
@@ -19,6 +20,7 @@ struct DesktopTodoView: View {
 
     @State private var showCompleted = false
     @State private var shimmerID: UUID?
+    @State private var draggingTodoID: UUID?
 
     private var effectiveFilter: TodoCategoryFilter {
         if let cid = pinnedCategoryID {
@@ -121,6 +123,35 @@ struct DesktopTodoView: View {
                         .monospacedDigit()
                         .foregroundStyle(summary.remaining == 0 && summary.total > 0 ? GoalTheme.emerald.readableAccent(for: colorScheme) : accent)
                         .layoutPriority(1)
+                }
+
+                // 若正在查看具体分类且有其他分类/未分类的进行中任务，提供一键「归入已有任务」小菜单
+                if let cat = activeFilterCategory {
+                    let pullable = store.activeTodos.filter { $0.categoryID != cat.id }
+                    if !pullable.isEmpty {
+                        Menu {
+                            ForEach(pullable) { item in
+                                Button {
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.80)) {
+                                        store.setTodoCategory(todoID: item.id, categoryID: cat.id)
+                                    }
+                                } label: {
+                                    Label("归入「\(item.title)」", systemImage: "tray.and.arrow.down")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "tray.and.arrow.down")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(accent)
+                                .frame(width: 22, height: 22)
+                                .background(activeTheme.primaryColor.opacity(0.14), in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("将已有任务归入「\(cat.name)」")
+                    }
                 }
 
                 // 折叠/展开添加任务框按钮
@@ -294,6 +325,28 @@ struct DesktopTodoView: View {
                                 isFinalRemainingUnit: summary.remaining == 1 && !todo.hasSubtasks,
                                 store: store
                             )
+                            .opacity(draggingTodoID == todo.id ? 0.55 : 1.0)
+                            .onDrag {
+                                draggingTodoID = todo.id
+                                return NSItemProvider(object: todo.id.uuidString as NSString)
+                            }
+                            .onDrop(
+                                of: [UTType.plainText],
+                                delegate: TodoReorderDropDelegate(
+                                    targetID: todo.id,
+                                    draggingID: $draggingTodoID,
+                                    onMove: { fromID, toID in
+                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                                            store.moveTodo(fromID: fromID, toID: toID)
+                                        }
+                                    }
+                                )
+                            )
+                            .onHover { _ in
+                                if NSEvent.pressedMouseButtons == 0 && draggingTodoID != nil {
+                                    draggingTodoID = nil
+                                }
+                            }
                         }
 
                         // 已完成折叠区
@@ -391,6 +444,30 @@ struct DesktopTodoView: View {
                         selectedFilter = filter
                     }
                     .contextMenu {
+                        Button {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.80)) {
+                                selectedFilter = filter
+                            }
+                            setQuickAddVisible(true)
+                        } label: {
+                            Label("在「\(cat.name)」中新建任务", systemImage: "plus.circle")
+                        }
+
+                        let pullable = store.activeTodos.filter { $0.categoryID != cat.id }
+                        if !pullable.isEmpty {
+                            Menu("归入已有任务") {
+                                ForEach(pullable) { item in
+                                    Button(item.title) {
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.80)) {
+                                            store.setTodoCategory(todoID: item.id, categoryID: cat.id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Divider()
+
                         let isCatDetached = store.isTodoCategoryWindowDetached(cat.id)
                         Button {
                             store.toggleDetachedTodoCategoryWindow(cat.id)
@@ -581,6 +658,7 @@ struct SingleTodoWindowView: View {
     @State private var newSubtaskText = ""
     @FocusState private var isSubtaskFocused: Bool
     @State private var shimmerID: UUID?
+    @State private var draggingSubtaskID: UUID?
 
     var body: some View {
         let accent = todo.theme.readableAccent(for: colorScheme)
@@ -645,7 +723,7 @@ struct SingleTodoWindowView: View {
                     }
 
                     if !isEditingTitle && todo.hasSubtasks {
-                        Text("\(todo.completedSubtaskCount)/\(todo.subtasks.count)")
+                        Text("\(todo.completedSubtaskCount)/\(todo.totalSubtaskLeafCount)")
                             .font(.system(size: 9.5, weight: .heavy, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(todo.isOneSubtaskAway ? Color.orange : accent)
@@ -723,7 +801,7 @@ struct SingleTodoWindowView: View {
             if todo.hasSubtasks {
                 StageSegmentBar(
                     stageCount: todo.completedSubtaskCount,
-                    stageSize: todo.subtasks.count,
+                    stageSize: todo.totalSubtaskLeafCount,
                     stepSize: 1,
                     theme: todo.isCompleted ? .emerald : todo.theme,
                     isAlmostFull: todo.isOneSubtaskAway,
@@ -796,7 +874,7 @@ struct SingleTodoWindowView: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            // 子任务列表（无多余空状态提示文字）
+            // 子任务列表（无多余空状态提示文字，支持拖拽排序）
             if !todo.subtasks.isEmpty {
                 NoBarScrollView {
                     VStack(alignment: .leading, spacing: 4) {
@@ -804,7 +882,8 @@ struct SingleTodoWindowView: View {
                             TodoSubtaskRow(
                                 todo: todo,
                                 subtask: sub,
-                                isFinalSubtask: todo.isOneSubtaskAway && !sub.isCompleted,
+                                isFinalSubtask: todo.isOneSubtaskAway && !sub.isCompleted && !sub.hasChildren,
+                                draggingSubtaskID: $draggingSubtaskID,
                                 store: store
                             )
                         }
@@ -868,6 +947,7 @@ private struct TodoRowCard: View {
     @State private var newSubtaskText = ""
     @FocusState private var isSubtaskFieldFocused: Bool
     @State private var finalPulse = false
+    @State private var draggingSubtaskID: UUID?
 
     var body: some View {
         let accent = todo.theme.readableAccent(for: colorScheme)
@@ -967,8 +1047,8 @@ private struct TodoRowCard: View {
                         HStack(spacing: 6) {
                             if todo.hasSubtasks {
                                 Text(todo.isOneSubtaskAway
-                                     ? "✨ 差最后 1 个子任务 (\(todo.completedSubtaskCount)/\(todo.subtasks.count))"
-                                     : "子任务 \(todo.completedSubtaskCount)/\(todo.subtasks.count)")
+                                     ? "✨ 差最后 1 步 (\(todo.completedSubtaskCount)/\(todo.totalSubtaskLeafCount))"
+                                     : "子任务 \(todo.completedSubtaskCount)/\(todo.totalSubtaskLeafCount)")
                                     .font(.system(size: 10, weight: .bold, design: .rounded))
                                     .monospacedDigit()
                                     .foregroundStyle(todo.isOneSubtaskAway ? (colorScheme == .dark ? .orange : Color(red: 0.78, green: 0.36, blue: 0.02)) : accent)
@@ -1115,7 +1195,10 @@ private struct TodoRowCard: View {
                         .buttonStyle(.plain)
                         .help("删除待办")
                     }
-                } else if todo.hasSubtasks {
+                }
+
+                // 折叠/展开按钮常驻最右侧，永不被悬停功能键顶掉或冲突！
+                if todo.hasSubtasks {
                     Button {
                         withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) {
                             isExpanded.toggle()
@@ -1125,9 +1208,11 @@ private struct TodoRowCard: View {
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(.secondary)
                             .frame(width: 22, height: 22)
+                            .background(Color.primary.opacity(isHovering ? 0.08 : 0.04), in: Circle())
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .help(isExpanded ? "收起子任务" : "展开子任务")
                 }
             }
 
@@ -1135,7 +1220,7 @@ private struct TodoRowCard: View {
             if todo.hasSubtasks {
                 StageSegmentBar(
                     stageCount: todo.completedSubtaskCount,
-                    stageSize: todo.subtasks.count,
+                    stageSize: todo.totalSubtaskLeafCount,
                     stepSize: 1,
                     theme: todo.theme,
                     isAlmostFull: todo.isOneSubtaskAway,
@@ -1144,14 +1229,15 @@ private struct TodoRowCard: View {
                 .padding(.leading, 28)
             }
 
-            // 子任务列表（默认展开，整行左侧均可直接点击打钩 + 独立智能提醒）
+            // 子任务列表（默认展开，整行支持嵌套子任务 + 拖拽换序 + 独立智能提醒）
             if isExpanded && todo.hasSubtasks {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(todo.subtasks) { sub in
                         TodoSubtaskRow(
                             todo: todo,
                             subtask: sub,
-                            isFinalSubtask: todo.isOneSubtaskAway && !sub.isCompleted,
+                            isFinalSubtask: todo.isOneSubtaskAway && !sub.isCompleted && !sub.hasChildren,
+                            draggingSubtaskID: $draggingSubtaskID,
                             store: store
                         )
                     }
@@ -1267,13 +1353,15 @@ private struct TodoRowCard: View {
     }
 }
 
-// MARK: - 子任务行（点圆圈灵敏打钩 + 点文字直接内联编辑 + 独立智能提醒）
+// MARK: - 递归子任务行（支持无限层级嵌套子任务 + 点圆圈打钩 + 点文字编辑 + 独立提醒 + 完成时间）
 
 private struct TodoSubtaskRow: View {
     let todo: TodoItem
     let subtask: TodoSubtask
     let isFinalSubtask: Bool
+    @Binding var draggingSubtaskID: UUID?
     @ObservedObject var store: GoalStore
+    var depth: Int = 0
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovering = false
@@ -1281,146 +1369,321 @@ private struct TodoSubtaskRow: View {
     @State private var isEditing = false
     @State private var draft = ""
     @FocusState private var isFocused: Bool
+
+    @State private var isExpanded = true
+    @State private var isAddingChild = false
+    @State private var childDraft = ""
+    @FocusState private var isChildFieldFocused: Bool
     @State private var breathe = false
 
     var body: some View {
         let accent = todo.theme.readableAccent(for: colorScheme)
 
-        HStack(spacing: 6) {
-            // 22×22 实心透明热区勾选圆圈，一点即打钩
-            Button {
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.72)) {
-                    store.toggleSubtask(todoID: todo.id, subtaskID: subtask.id)
-                }
-            } label: {
-                ZStack {
-                    Color.white.opacity(0.001)
-                        .frame(width: 22, height: 22)
-                    if subtask.isCompleted {
-                        Circle()
-                            .fill(todo.theme.gradient)
-                            .frame(width: 15, height: 15)
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 8, weight: .heavy))
-                            .foregroundStyle(.white)
-                    } else {
-                        Circle()
-                            .strokeBorder(
-                                isFinalSubtask
-                                    ? Color.orange.opacity(breathe ? 0.95 : 0.45)
-                                    : todo.theme.primaryColor.opacity(0.75),
-                                lineWidth: isFinalSubtask ? 1.75 : 1.45
-                            )
-                            .frame(width: 15, height: 15)
-                            .background(
-                                Circle().fill(
-                                    isFinalSubtask
-                                        ? Color.orange.opacity(breathe ? 0.22 : 0.06)
-                                        : todo.theme.primaryColor.opacity(0.06)
-                                )
-                            )
-                    }
-                }
-                .scaleEffect(isFinalSubtask && breathe ? 1.12 : 1.0)
-                .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help(subtask.isCompleted ? "取消完成" : "勾选完成")
-
-            // 点击文字直接原位编辑子任务
-            if isEditing {
-                TextField("子任务内容", text: $draft)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                    .focused($isFocused)
-                    .onSubmit { commitEdit() }
-                    .onChange(of: isFocused) { _, focused in
-                        if !focused && isEditing { commitEdit() }
-                    }
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(colorScheme == .dark ? Color.white.opacity(0.12) : Color.white.opacity(0.55))
-                    )
-            } else {
-                HStack(spacing: 5) {
-                    Text(subtask.title)
-                        .font(.system(size: 11.5, weight: subtask.isCompleted ? .regular : .medium, design: .rounded))
-                        .strikethrough(subtask.isCompleted, color: .secondary)
-                        .foregroundStyle(subtask.isCompleted ? .secondary : .primary)
-                        .lineLimit(1)
-
-                    if !subtask.isCompleted,
-                       let tag = reminderTagText(remindAt: subtask.remindAt, smartIdle: subtask.smartRemindIdle) {
-                        reminderTagPill(text: tag, isOverdue: subtask.remindAt.map { SmartDateParser.isOverdue($0) } ?? false)
-                    }
-
-                    Spacer(minLength: 4)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    NSApp.activate(ignoringOtherApps: true)
-                    draft = subtask.title
-                    isEditing = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                        isFocused = true
-                    }
-                }
-                .help("点击直接编辑子任务")
-            }
-
-            if (isHovering || isScheduleOpen) && !isEditing && !subtask.isCompleted {
-                TodoReminderMenuButton(
-                    isPopoverPresented: $isScheduleOpen,
-                    hasActive: subtask.hasActiveReminder,
-                    currentDate: subtask.remindAt,
-                    accent: accent,
-                    compact: true,
-                    onScheduleDate: { date in
-                        store.scheduleSubtaskReminder(todoID: todo.id, subtaskID: subtask.id, remindAt: date, smartIdle: false)
-                    },
-                    onSmartIdle: {
-                        store.scheduleSubtaskReminder(todoID: todo.id, subtaskID: subtask.id, remindAt: nil, smartIdle: true)
-                    },
-                    onStartSprint: {
-                        store.startTodoMicroSprint(todo: todo, subtask: subtask, seconds: 120)
-                    },
-                    onRemindNow: {
-                        store.triggerImmediateTodoReminder(todoID: todo.id, subtaskID: subtask.id)
-                    },
-                    onClear: {
-                        store.scheduleSubtaskReminder(todoID: todo.id, subtaskID: subtask.id, remindAt: nil, smartIdle: false)
-                    }
-                )
-            }
-
-            if isHovering && !isEditing {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                // 22×22 实心透明热区勾选圆圈，一点即打钩
                 Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) {
-                        store.deleteSubtask(todoID: todo.id, subtaskID: subtask.id)
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.72)) {
+                        store.toggleSubtask(todoID: todo.id, subtaskID: subtask.id)
                     }
                 } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 18, height: 18)
-                        .background(Color.primary.opacity(0.07), in: Circle())
-                        .contentShape(Circle())
+                    ZStack {
+                        Color.white.opacity(0.001)
+                            .frame(width: 22, height: 22)
+                        if subtask.isCompleted {
+                            Circle()
+                                .fill(todo.theme.gradient)
+                                .frame(width: 15, height: 15)
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 8, weight: .heavy))
+                                .foregroundStyle(.white)
+                        } else {
+                            Circle()
+                                .strokeBorder(
+                                    isFinalSubtask
+                                        ? Color.orange.opacity(breathe ? 0.95 : 0.45)
+                                        : todo.theme.primaryColor.opacity(0.75),
+                                    lineWidth: isFinalSubtask ? 1.75 : 1.45
+                                )
+                                .frame(width: 15, height: 15)
+                                .background(
+                                    Circle().fill(
+                                        isFinalSubtask
+                                            ? Color.orange.opacity(breathe ? 0.22 : 0.06)
+                                            : todo.theme.primaryColor.opacity(0.06)
+                                    )
+                                )
+                        }
+                    }
+                    .scaleEffect(isFinalSubtask && breathe ? 1.12 : 1.0)
+                    .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help("删除子任务")
+                .help(subtask.isCompleted ? "取消完成" : "勾选完成")
+
+                // 点击文字直接原位编辑子任务
+                if isEditing {
+                    TextField("子任务内容", text: $draft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                        .focused($isFocused)
+                        .onSubmit { commitEdit() }
+                        .onChange(of: isFocused) { _, focused in
+                            if !focused && isEditing { commitEdit() }
+                        }
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(colorScheme == .dark ? Color.white.opacity(0.12) : Color.white.opacity(0.55))
+                        )
+                } else {
+                    HStack(spacing: 4.5) {
+                        Text(subtask.title)
+                            .font(.system(size: depth == 0 ? 11.5 : 11, weight: subtask.isCompleted ? .regular : .medium, design: .rounded))
+                            .strikethrough(subtask.isCompleted, color: .secondary)
+                            .foregroundStyle(subtask.isCompleted ? .secondary : .primary)
+                            .lineLimit(1)
+
+                        if subtask.hasChildren {
+                            Text("\(subtask.leafCompletedCount)/\(subtask.leafTotalCount)")
+                                .font(.system(size: 8.5, weight: .heavy, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(subtask.isOneChildAway ? Color.orange : accent)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    (subtask.isOneChildAway ? Color.orange.opacity(0.15) : todo.theme.primaryColor.opacity(0.13)),
+                                    in: Capsule()
+                                )
+                        }
+
+                        if !subtask.isCompleted,
+                           let tag = reminderTagText(remindAt: subtask.remindAt, smartIdle: subtask.smartRemindIdle) {
+                            reminderTagPill(text: tag, isOverdue: subtask.remindAt.map { SmartDateParser.isOverdue($0) } ?? false)
+                        }
+
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        NSApp.activate(ignoringOtherApps: true)
+                        draft = subtask.title
+                        isEditing = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                            isFocused = true
+                        }
+                    }
+                    .help("点击直接编辑子任务")
+                }
+
+                // 已完成子任务在静默态展示完成时间
+                if subtask.isCompleted && !isHovering && !isEditing, let doneAt = subtask.completedAt {
+                    Text(formatCompletedTimestamp(doneAt, compact: true))
+                        .font(.system(size: 9, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                }
+
+                // 悬停动作：+ 添加下级子任务 / 🔔 智能提醒 / × 删除
+                if (isHovering || isScheduleOpen || isAddingChild) && !isEditing {
+                    if !subtask.isCompleted {
+                        Button {
+                            NSApp.activate(ignoringOtherApps: true)
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) {
+                                isExpanded = true
+                                isAddingChild.toggle()
+                            }
+                            if isAddingChild {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                    isChildFieldFocused = true
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(isAddingChild ? .white : accent)
+                                .frame(width: 18, height: 18)
+                                .background(
+                                    isAddingChild
+                                        ? AnyShapeStyle(todo.theme.gradient)
+                                        : AnyShapeStyle(todo.theme.primaryColor.opacity(0.14)),
+                                    in: Circle()
+                                )
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("为此子任务添加下级子任务")
+
+                        TodoReminderMenuButton(
+                            isPopoverPresented: $isScheduleOpen,
+                            hasActive: subtask.hasActiveReminder,
+                            currentDate: subtask.remindAt,
+                            accent: accent,
+                            compact: true,
+                            onScheduleDate: { date in
+                                store.scheduleSubtaskReminder(todoID: todo.id, subtaskID: subtask.id, remindAt: date, smartIdle: false)
+                            },
+                            onSmartIdle: {
+                                store.scheduleSubtaskReminder(todoID: todo.id, subtaskID: subtask.id, remindAt: nil, smartIdle: true)
+                            },
+                            onStartSprint: {
+                                store.startTodoMicroSprint(todo: todo, subtask: subtask, seconds: 120)
+                            },
+                            onRemindNow: {
+                                store.triggerImmediateTodoReminder(todoID: todo.id, subtaskID: subtask.id)
+                            },
+                            onClear: {
+                                store.scheduleSubtaskReminder(todoID: todo.id, subtaskID: subtask.id, remindAt: nil, smartIdle: false)
+                            }
+                        )
+                    }
+
+                    Button {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) {
+                            store.deleteSubtask(todoID: todo.id, subtaskID: subtask.id)
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                            .background(Color.primary.opacity(0.07), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("删除子任务")
+                }
+
+                // 独立常驻折叠按钮（固定在最右侧，绝不与悬停功能键冲突）
+                if subtask.hasChildren && !isEditing {
+                    Button {
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.80)) {
+                            isExpanded.toggle()
+                        }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(isHovering ? .primary : .secondary)
+                            .frame(width: 20, height: 20)
+                            .background(
+                                isHovering ? Color.primary.opacity(0.07) : Color.clear,
+                                in: Circle()
+                            )
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(isExpanded ? "收起下级子任务" : "展开下级子任务")
+                }
             }
-        }
-        .padding(.horizontal, 5)
-        .padding(.vertical, 2.5)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isHovering ? Color.primary.opacity(0.055) : Color.clear)
-        )
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.12)) {
-                isHovering = hovering
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2.5)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isHovering ? Color.primary.opacity(0.055) : Color.clear)
+            )
+            .opacity(draggingSubtaskID == subtask.id ? 0.45 : 1.0)
+            .onDrag {
+                draggingSubtaskID = subtask.id
+                return NSItemProvider(object: subtask.id.uuidString as NSString)
+            }
+            .onDrop(
+                of: [UTType.plainText],
+                delegate: SubtaskReorderDropDelegate(
+                    targetID: subtask.id,
+                    draggingID: $draggingSubtaskID,
+                    onMove: { fromID, toID in
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.80)) {
+                            store.moveSubtask(in: todo.id, fromSubtaskID: fromID, toSubtaskID: toID)
+                        }
+                    }
+                )
+            )
+            .onHover { hovering in
+                if NSEvent.pressedMouseButtons == 0 && draggingSubtaskID != nil {
+                    draggingSubtaskID = nil
+                }
+                withAnimation(.easeInOut(duration: 0.12)) {
+                    isHovering = hovering
+                }
+            }
+
+            // 递归渲染下级子任务（用 overlay 绘制左侧竖向引导线，绝不拉伸卡片高度）
+            if isExpanded && subtask.hasChildren {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(subtask.subtasks) { child in
+                        TodoSubtaskRow(
+                            todo: todo,
+                            subtask: child,
+                            isFinalSubtask: (subtask.isOneChildAway || todo.isOneSubtaskAway) && !child.isCompleted && !child.hasChildren,
+                            draggingSubtaskID: $draggingSubtaskID,
+                            store: store,
+                            depth: depth + 1
+                        )
+                    }
+                }
+                .padding(.leading, 8)
+                .overlay(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(todo.theme.primaryColor.opacity(0.24))
+                        .frame(width: 1.5)
+                        .padding(.vertical, 4)
+                }
+                .padding(.leading, depth < 3 ? 13 : 6)
+            }
+
+            // 快捷添加下级子任务胶囊输入框（支持智能日期实时预览）
+            if isAddingChild {
+                let parsedChild = SmartDateParser.parse(childDraft)
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.turn.down.right")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(accent)
+
+                    TextField("添加下级子任务…", text: $childDraft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .focused($isChildFieldFocused)
+                        .onSubmit {
+                            submitChildSubtask()
+                        }
+
+                    if let parsed = parsedChild {
+                        Text(SmartDateParser.formatSmartTag(for: parsed.date, compact: true))
+                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(colorScheme == .dark ? Color.orange : Color(red: 0.78, green: 0.36, blue: 0.02))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                    }
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            isAddingChild = false
+                            childDraft = ""
+                        }
+                    } label: {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16, height: 16)
+                            .background(Color.primary.opacity(0.08), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.09) : Color.white.opacity(0.52))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(todo.theme.primaryColor.opacity(0.42), lineWidth: 0.75)
+                )
+                .padding(.leading, depth < 3 ? 18 : 10)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .task(id: isFinalSubtask) {
@@ -1438,9 +1701,24 @@ private struct TodoSubtaskRow: View {
         store.renameSubtask(todoID: todo.id, subtaskID: subtask.id, title: draft)
         isEditing = false
     }
+
+    private func submitChildSubtask() {
+        let trimmed = childDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            withAnimation(.easeOut(duration: 0.16)) {
+                isAddingChild = false
+            }
+            return
+        }
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.78)) {
+            _ = store.addSubtask(to: todo.id, parentSubtaskID: subtask.id, title: trimmed)
+        }
+        childDraft = ""
+        isChildFieldFocused = true
+    }
 }
 
-// MARK: - 已完成紧凑行
+// MARK: - 已完成紧凑行（显示精确完成日期与时间）
 
 private struct CompletedTodoRow: View {
     let todo: TodoItem
@@ -1468,19 +1746,34 @@ private struct CompletedTodoRow: View {
             .buttonStyle(.plain)
             .help("还原为未完成")
 
-            Text(todo.title)
-                .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                .strikethrough(true, color: .secondary)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 5) {
+                    Text(todo.title)
+                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                        .strikethrough(true, color: .secondary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
 
-            if todo.hasSubtasks {
-                Text("\(todo.subtasks.count) 步")
-                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    if todo.hasSubtasks {
+                        Text("\(todo.totalSubtaskLeafCount) 步")
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                if let doneAt = todo.completedAt {
+                    HStack(spacing: 3) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 8, weight: .semibold))
+                        Text("完成于 \(formatCompletedTimestamp(doneAt, compact: false))")
+                            .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                            .monospacedDigit()
+                    }
                     .foregroundStyle(.tertiary)
+                }
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             Button {
                 withAnimation(.easeOut(duration: 0.2)) {
@@ -1496,12 +1789,29 @@ private struct CompletedTodoRow: View {
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 5.5)
+        .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(Color.primary.opacity(0.03))
         )
     }
+}
+
+private func formatCompletedTimestamp(_ date: Date, compact: Bool) -> String {
+    let cal = Calendar.current
+    let hmFmt = DateFormatter()
+    hmFmt.dateFormat = "HH:mm"
+    let hm = hmFmt.string(from: date)
+
+    if cal.isDateInToday(date) {
+        return compact ? hm : "今天 \(hm)"
+    }
+    if cal.isDateInYesterday(date) {
+        return compact ? "昨 \(hm)" : "昨天 \(hm)"
+    }
+    let fullFmt = DateFormatter()
+    fullFmt.dateFormat = compact ? "M/d HH:mm" : "M月d日 HH:mm"
+    return fullFmt.string(from: date)
 }
 
 // MARK: - 子任务 & 主任务共用智能日期与倒计时选择浮层（倒计时 + 智能日期速选 + 完整日历时间选择器）
@@ -1752,4 +2062,56 @@ private func reminderTagPill(text: String, isOverdue: Bool = false) -> some View
     .padding(.horizontal, 5.5)
     .padding(.vertical, 1.5)
     .background(tint.opacity(0.14), in: Capsule())
+}
+
+// MARK: - 丝滑拖拽换序 DropDelegate（支持主待办 & 任意层级子任务实时重排）
+
+private struct TodoReorderDropDelegate: DropDelegate {
+    let targetID: UUID
+    @Binding var draggingID: UUID?
+    let onMove: (UUID, UUID) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        draggingID != nil
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard let fromID = draggingID, fromID != targetID else { return }
+        onMove(fromID, targetID)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard draggingID != nil else { return DropProposal(operation: .forbidden) }
+        return DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingID = nil
+        return true
+    }
+}
+
+private struct SubtaskReorderDropDelegate: DropDelegate {
+    let targetID: UUID
+    @Binding var draggingID: UUID?
+    let onMove: (UUID, UUID) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        draggingID != nil
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard let fromID = draggingID, fromID != targetID else { return }
+        onMove(fromID, targetID)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard draggingID != nil else { return DropProposal(operation: .forbidden) }
+        return DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingID = nil
+        return true
+    }
 }

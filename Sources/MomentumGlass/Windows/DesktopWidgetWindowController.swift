@@ -278,10 +278,10 @@ final class DesktopWidgetWindowController: NSObject, NSWindowDelegate {
         let maxHeight: CGFloat = baseChrome + 38 + CGFloat(maxVisibleRows * 110 + (maxVisibleRows - 1) * 8)
 
         if let tid = instance.pinnedTodoID {
-            let subCount = store.todos.first(where: { $0.id == tid })?.subtasks.count ?? 0
+            let subCount = store.todos.first(where: { $0.id == tid })?.totalVisibleSubtaskRows ?? 0
             let h: CGFloat = subCount == 0
                 ? 152
-                : min(380, CGFloat(158 + min(7, subCount) * 30))
+                : min(440, CGFloat(158 + min(9, subCount) * 30))
             return NSSize(width: 320, height: h)
         }
 

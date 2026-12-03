@@ -259,21 +259,13 @@ final class GoalStore: ObservableObject {
     }
 
     func childGoals(of groupID: UUID) -> [GoalItem] {
-        goals
-            .filter { $0.parentGroupID == groupID }
-            .sorted { lhs, rhs in
-                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
-                return false
-            }
+        let base = goals.filter { $0.parentGroupID == groupID }
+        return base.filter(\.isPinned) + base.filter { !$0.isPinned }
     }
 
     var standaloneGoals: [GoalItem] {
-        goals
-            .filter { $0.parentGroupID == nil }
-            .sorted { lhs, rhs in
-                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
-                return false
-            }
+        let base = goals.filter { $0.parentGroupID == nil }
+        return base.filter(\.isPinned) + base.filter { !$0.isPinned }
     }
 
     func togglePin(goalID: UUID) {
@@ -282,6 +274,67 @@ final class GoalStore: ObservableObject {
         if goals[idx].isPinned {
             activeGoalID = goalID
         }
+    }
+
+    /// 拖拽重排目标卡片（支持同组内实时换序、越过置顶项自动同步置顶态、以及「全部」模式下跨大目标拖移）
+    func moveGoal(fromID: UUID, toID: UUID) {
+        guard fromID != toID,
+              let fromIdx = goals.firstIndex(where: { $0.id == fromID }),
+              let toIdx = goals.firstIndex(where: { $0.id == toID }) else { return }
+
+        let fromGroupID = goals[fromIdx].parentGroupID
+        let targetGoal = goals[toIdx]
+        let targetGroupID = targetGoal.parentGroupID
+
+        if fromGroupID == targetGroupID {
+            // 同组（或同为独立目标）内按当前视觉顺序（置顶在前）精准换序，并回写进原槽位
+            var visual = targetGroupID.map { childGoals(of: $0) } ?? standaloneGoals
+            guard let vFrom = visual.firstIndex(where: { $0.id == fromID }),
+                  let vTo = visual.firstIndex(where: { $0.id == toID }),
+                  vFrom != vTo else { return }
+
+            var moved = visual.remove(at: vFrom)
+            moved.isPinned = targetGoal.isPinned
+            visual.insert(moved, at: vTo)
+
+            let slotIndices = goals.indices.filter { goals[$0].parentGroupID == targetGroupID }
+            guard slotIndices.count == visual.count else { return }
+            var updated = goals
+            for (slot, item) in zip(slotIndices, visual) {
+                updated[slot] = item
+            }
+            goals = updated
+        } else {
+            // 跨组拖移：移入目标所属大目标（或独立目标）并落在目标卡片位置
+            var updated = goals
+            var moved = updated.remove(at: fromIdx)
+            moved.parentGroupID = targetGroupID
+            moved.isPinned = targetGoal.isPinned
+            if let insertIdx = updated.firstIndex(where: { $0.id == toID }) {
+                updated.insert(moved, at: insertIdx)
+            } else {
+                updated.append(moved)
+            }
+            goals = updated
+        }
+    }
+
+    /// 将目标直接拖入指定大目标（或拖到独立目标区）
+    func moveGoalToGroup(goalID: UUID, targetGroupID: UUID?) {
+        guard let idx = goals.firstIndex(where: { $0.id == goalID }) else { return }
+        guard goals[idx].parentGroupID != targetGroupID else { return }
+        goals[idx].parentGroupID = targetGroupID
+    }
+
+    /// 拖拽重排上位大目标顺序
+    func moveGroup(fromID: UUID, toID: UUID) {
+        guard fromID != toID,
+              let fromIdx = groups.firstIndex(where: { $0.id == fromID }),
+              let toIdx = groups.firstIndex(where: { $0.id == toID }) else { return }
+        var updated = groups
+        let moved = updated.remove(at: fromIdx)
+        updated.insert(moved, at: toIdx)
+        groups = updated
     }
 
     /// 上位大目标综合进度：旗下子目标完成率的算术平均（避免大基数子项稀释小基数子项）
@@ -793,7 +846,7 @@ final class GoalStore: ObservableObject {
             if let fid = finishedGoalID, let goal = goals.first(where: { $0.id == fid }) {
                 onMicroSprintFinished?(goal)
             } else if let tid = finishedTodoID, let todo = todos.first(where: { $0.id == tid }) {
-                let sub = finishedSubtaskID.flatMap { sid in todo.subtasks.first(where: { $0.id == sid }) }
+                let sub = finishedSubtaskID.flatMap { todo.findSubtask(id: $0) }
                 onTodoMicroSprintFinished?(todo, sub)
             }
         }
@@ -810,12 +863,10 @@ final class GoalStore: ObservableObject {
     }
 
     func activeTodos(matching filter: TodoCategoryFilter) -> [TodoItem] {
-        filteredTodos(matching: filter)
-            .filter { !$0.isCompleted }
-            .sorted { lhs, rhs in
-                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
-                return lhs.createdAt < rhs.createdAt
-            }
+        let base = filteredTodos(matching: filter).filter { !$0.isCompleted }
+        let pinned = base.filter(\.isPinned)
+        let unpinned = base.filter { !$0.isPinned }
+        return pinned + unpinned
     }
 
     func completedTodos(matching filter: TodoCategoryFilter) -> [TodoItem] {
@@ -848,7 +899,7 @@ final class GoalStore: ObservableObject {
                 total += 1
                 if item.isCompleted { done += 1 }
             } else {
-                total += item.subtasks.count
+                total += item.totalSubtaskLeafCount
                 done += item.completedSubtaskCount
             }
         }
@@ -976,8 +1027,15 @@ final class GoalStore: ObservableObject {
         return nil
     }
 
+    /// 快捷添加子任务（支持向主待办添加，也支持向任意层级的子任务继续嵌套添加子任务！）
     @discardableResult
-    func addSubtask(to todoID: UUID, title: String, remindAt: Date? = nil, smartRemindIdle: Bool = false) -> TodoSubtask? {
+    func addSubtask(
+        to todoID: UUID,
+        parentSubtaskID: UUID? = nil,
+        title: String,
+        remindAt: Date? = nil,
+        smartRemindIdle: Bool = false
+    ) -> TodoSubtask? {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let idx = todos.firstIndex(where: { $0.id == todoID }) else { return nil }
@@ -990,7 +1048,14 @@ final class GoalStore: ObservableObject {
         }
 
         let sub = TodoSubtask(title: finalTitle, remindAt: finalRemindAt, smartRemindIdle: smartRemindIdle)
-        todos[idx].subtasks.append(sub)
+        if let parentSubID = parentSubtaskID {
+            guard insertChildSubtask(sub, under: parentSubID, in: &todos[idx].subtasks) else {
+                return nil
+            }
+        } else {
+            todos[idx].subtasks.append(sub)
+        }
+
         if todos[idx].isCompleted {
             todos[idx].isCompleted = false
             todos[idx].completedAt = nil
@@ -1009,9 +1074,10 @@ final class GoalStore: ObservableObject {
     func renameSubtask(todoID: UUID, subtaskID: UUID, title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              let tIdx = todos.firstIndex(where: { $0.id == todoID }),
-              let sIdx = todos[tIdx].subtasks.firstIndex(where: { $0.id == subtaskID }) else { return }
-        todos[tIdx].subtasks[sIdx].title = trimmed
+              let tIdx = todos.firstIndex(where: { $0.id == todoID }) else { return }
+        _ = mutateSubtask(id: subtaskID, in: &todos[tIdx].subtasks) { node in
+            node.title = trimmed
+        }
     }
 
     func toggleTodo(id: UUID) {
@@ -1022,12 +1088,7 @@ final class GoalStore: ObservableObject {
         if becomingDone {
             todos[idx].remindAt = nil
             todos[idx].smartRemindIdle = false
-            for sIdx in todos[idx].subtasks.indices {
-                todos[idx].subtasks[sIdx].isCompleted = true
-                todos[idx].subtasks[sIdx].completedAt = Date()
-                todos[idx].subtasks[sIdx].remindAt = nil
-                todos[idx].subtasks[sIdx].smartRemindIdle = false
-            }
+            setAllSubtasksCompleted(true, in: &todos[idx].subtasks)
             triggerTodoCelebration(
                 todo: todos[idx],
                 subtask: nil,
@@ -1040,20 +1101,16 @@ final class GoalStore: ObservableObject {
     }
 
     func toggleSubtask(todoID: UUID, subtaskID: UUID) {
-        guard let tIdx = todos.firstIndex(where: { $0.id == todoID }),
-              let sIdx = todos[tIdx].subtasks.firstIndex(where: { $0.id == subtaskID }) else { return }
+        guard let tIdx = todos.firstIndex(where: { $0.id == todoID }) else { return }
+        var toggledNode: TodoSubtask?
+        var becomingDone = false
 
-        let becomingDone = !todos[tIdx].subtasks[sIdx].isCompleted
-        todos[tIdx].subtasks[sIdx].isCompleted = becomingDone
-        todos[tIdx].subtasks[sIdx].completedAt = becomingDone ? Date() : nil
+        let found = toggleSubtaskRecursive(id: subtaskID, in: &todos[tIdx].subtasks, toggled: &toggledNode, becameDone: &becomingDone)
+        guard found, let sub = toggledNode else { return }
 
         if becomingDone {
-            todos[tIdx].subtasks[sIdx].remindAt = nil
-            todos[tIdx].subtasks[sIdx].smartRemindIdle = false
-
-            let sub = todos[tIdx].subtasks[sIdx]
-            let allSubsDone = todos[tIdx].subtasks.allSatisfy(\.isCompleted)
-            if allSubsDone {
+            let allTopDone = !todos[tIdx].subtasks.isEmpty && todos[tIdx].subtasks.allSatisfy(\.isCompleted)
+            if allTopDone {
                 todos[tIdx].isCompleted = true
                 todos[tIdx].completedAt = Date()
                 todos[tIdx].remindAt = nil
@@ -1092,6 +1149,80 @@ final class GoalStore: ObservableObject {
         detachedTodoIDs.removeAll { $0 == id }
     }
 
+    /// 拖拽排序主待办（支持任意分类视图内流畅换序，跨置顶区自动同步置顶状态）
+    func moveTodo(fromID: UUID, toID: UUID) {
+        guard fromID != toID,
+              let fromIdx = todos.firstIndex(where: { $0.id == fromID }),
+              let toIdx = todos.firstIndex(where: { $0.id == toID }) else { return }
+        var item = todos.remove(at: fromIdx)
+        item.isPinned = todos[toIdx > fromIdx ? toIdx - 1 : toIdx].isPinned
+        let insertIdx = toIdx > fromIdx ? toIdx : toIdx
+        todos.insert(item, at: min(todos.count, max(0, insertIdx)))
+    }
+
+    /// 拖拽排序子任务（支持同级换序，也支持跨层级拖拽，自带防循环保护）
+    func moveSubtask(in todoID: UUID, fromSubtaskID: UUID, toSubtaskID: UUID) {
+        guard fromSubtaskID != toSubtaskID,
+              let tIdx = todos.firstIndex(where: { $0.id == todoID }) else { return }
+
+        // 防止把父子任务拖进自己的后代里造成死循环
+        if let movingNode = todos[tIdx].findSubtask(id: fromSubtaskID),
+           movingNode.findSubtask(id: toSubtaskID) != nil {
+            return
+        }
+
+        // 先尝试同级数组内直接换序（最顺滑）
+        if reorderSiblingSubtask(fromID: fromSubtaskID, toID: toSubtaskID, in: &todos[tIdx].subtasks) {
+            return
+        }
+
+        // 跨层级移动：先摘出，再插入到目标位置旁
+        guard let extracted = extractSubtaskRecursive(id: fromSubtaskID, in: &todos[tIdx].subtasks) else { return }
+        if !insertSubtaskNextTo(extracted, targetID: toSubtaskID, in: &todos[tIdx].subtasks) {
+            todos[tIdx].subtasks.append(extracted)
+        }
+    }
+
+    private func reorderSiblingSubtask(fromID: UUID, toID: UUID, in list: inout [TodoSubtask]) -> Bool {
+        if let fIdx = list.firstIndex(where: { $0.id == fromID }),
+           let tIdx = list.firstIndex(where: { $0.id == toID }) {
+            let item = list.remove(at: fIdx)
+            list.insert(item, at: tIdx)
+            return true
+        }
+        for idx in list.indices {
+            if reorderSiblingSubtask(fromID: fromID, toID: toID, in: &list[idx].subtasks) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func extractSubtaskRecursive(id targetID: UUID, in list: inout [TodoSubtask]) -> TodoSubtask? {
+        if let idx = list.firstIndex(where: { $0.id == targetID }) {
+            return list.remove(at: idx)
+        }
+        for idx in list.indices {
+            if let found = extractSubtaskRecursive(id: targetID, in: &list[idx].subtasks) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func insertSubtaskNextTo(_ node: TodoSubtask, targetID: UUID, in list: inout [TodoSubtask]) -> Bool {
+        if let idx = list.firstIndex(where: { $0.id == targetID }) {
+            list.insert(node, at: idx)
+            return true
+        }
+        for idx in list.indices {
+            if insertSubtaskNextTo(node, targetID: targetID, in: &list[idx].subtasks) {
+                return true
+            }
+        }
+        return false
+    }
+
     func isTodoWindowDetached(_ id: UUID) -> Bool {
         detachedTodoIDs.contains(id)
     }
@@ -1106,12 +1237,13 @@ final class GoalStore: ObservableObject {
 
     func deleteSubtask(todoID: UUID, subtaskID: UUID) {
         guard let tIdx = todos.firstIndex(where: { $0.id == todoID }) else { return }
-        todos[tIdx].subtasks.removeAll { $0.id == subtaskID }
-        if !todos[tIdx].subtasks.isEmpty && todos[tIdx].subtasks.allSatisfy(\.isCompleted) {
-            todos[tIdx].isCompleted = true
-            todos[tIdx].completedAt = Date()
+        if removeSubtaskRecursive(id: subtaskID, in: &todos[tIdx].subtasks) {
+            if !todos[tIdx].subtasks.isEmpty && todos[tIdx].subtasks.allSatisfy(\.isCompleted) {
+                todos[tIdx].isCompleted = true
+                todos[tIdx].completedAt = Date()
+            }
+            onDesktopWidgetLayoutChanged?()
         }
-        onDesktopWidgetLayoutChanged?()
     }
 
     func clearCompletedTodos() {
@@ -1125,10 +1257,11 @@ final class GoalStore: ObservableObject {
     }
 
     func scheduleSubtaskReminder(todoID: UUID, subtaskID: UUID, remindAt: Date?, smartIdle: Bool) {
-        guard let tIdx = todos.firstIndex(where: { $0.id == todoID }),
-              let sIdx = todos[tIdx].subtasks.firstIndex(where: { $0.id == subtaskID }) else { return }
-        todos[tIdx].subtasks[sIdx].remindAt = remindAt
-        todos[tIdx].subtasks[sIdx].smartRemindIdle = smartIdle
+        guard let tIdx = todos.firstIndex(where: { $0.id == todoID }) else { return }
+        _ = mutateSubtask(id: subtaskID, in: &todos[tIdx].subtasks) { node in
+            node.remindAt = remindAt
+            node.smartRemindIdle = smartIdle
+        }
     }
 
     func markTodoReminded(todoID: UUID) {
@@ -1139,17 +1272,123 @@ final class GoalStore: ObservableObject {
     }
 
     func markSubtaskReminded(todoID: UUID, subtaskID: UUID) {
-        guard let tIdx = todos.firstIndex(where: { $0.id == todoID }),
-              let sIdx = todos[tIdx].subtasks.firstIndex(where: { $0.id == subtaskID }) else { return }
-        todos[tIdx].subtasks[sIdx].remindAt = nil
-        todos[tIdx].subtasks[sIdx].smartRemindIdle = false
-        todos[tIdx].subtasks[sIdx].lastRemindedAt = Date()
+        guard let tIdx = todos.firstIndex(where: { $0.id == todoID }) else { return }
+        _ = mutateSubtask(id: subtaskID, in: &todos[tIdx].subtasks) { node in
+            node.remindAt = nil
+            node.smartRemindIdle = false
+            node.lastRemindedAt = Date()
+        }
     }
 
     func triggerImmediateTodoReminder(todoID: UUID, subtaskID: UUID? = nil) {
         guard let todo = todos.first(where: { $0.id == todoID }) else { return }
-        let sub = subtaskID.flatMap { sid in todo.subtasks.first(where: { $0.id == sid }) }
+        let sub = subtaskID.flatMap { todo.findSubtask(id: $0) }
         onTodoImmediateReminderRequested?(todo, sub)
+    }
+
+    // MARK: - 递归子任务树辅助函数
+
+    private func insertChildSubtask(_ child: TodoSubtask, under parentID: UUID, in list: inout [TodoSubtask]) -> Bool {
+        for idx in list.indices {
+            if list[idx].id == parentID {
+                list[idx].subtasks.append(child)
+                if list[idx].isCompleted {
+                    list[idx].isCompleted = false
+                    list[idx].completedAt = nil
+                }
+                return true
+            }
+            if insertChildSubtask(child, under: parentID, in: &list[idx].subtasks) {
+                if list[idx].isCompleted {
+                    list[idx].isCompleted = false
+                    list[idx].completedAt = nil
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private func mutateSubtask(id targetID: UUID, in list: inout [TodoSubtask], body: (inout TodoSubtask) -> Void) -> Bool {
+        for idx in list.indices {
+            if list[idx].id == targetID {
+                body(&list[idx])
+                return true
+            }
+            if mutateSubtask(id: targetID, in: &list[idx].subtasks, body: body) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func setAllSubtasksCompleted(_ done: Bool, in list: inout [TodoSubtask]) {
+        for idx in list.indices {
+            list[idx].isCompleted = done
+            list[idx].completedAt = done ? Date() : nil
+            if done {
+                list[idx].remindAt = nil
+                list[idx].smartRemindIdle = false
+            }
+            setAllSubtasksCompleted(done, in: &list[idx].subtasks)
+        }
+    }
+
+    private func toggleSubtaskRecursive(
+        id targetID: UUID,
+        in list: inout [TodoSubtask],
+        toggled: inout TodoSubtask?,
+        becameDone: inout Bool
+    ) -> Bool {
+        for idx in list.indices {
+            if list[idx].id == targetID {
+                let nextState = !list[idx].isCompleted
+                list[idx].isCompleted = nextState
+                list[idx].completedAt = nextState ? Date() : nil
+                if nextState {
+                    list[idx].remindAt = nil
+                    list[idx].smartRemindIdle = false
+                    setAllSubtasksCompleted(true, in: &list[idx].subtasks)
+                }
+                toggled = list[idx]
+                becameDone = nextState
+                return true
+            }
+            if toggleSubtaskRecursive(id: targetID, in: &list[idx].subtasks, toggled: &toggled, becameDone: &becameDone) {
+                if becameDone {
+                    // 子级全部完成后自动勾选父级子任务
+                    if !list[idx].subtasks.isEmpty && list[idx].subtasks.allSatisfy(\.isCompleted) {
+                        list[idx].isCompleted = true
+                        list[idx].completedAt = Date()
+                        list[idx].remindAt = nil
+                        list[idx].smartRemindIdle = false
+                    }
+                } else if list[idx].isCompleted {
+                    // 子级取消完成后，父级同步取消完成
+                    list[idx].isCompleted = false
+                    list[idx].completedAt = nil
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private func removeSubtaskRecursive(id targetID: UUID, in list: inout [TodoSubtask]) -> Bool {
+        if let directIdx = list.firstIndex(where: { $0.id == targetID }) {
+            list.remove(at: directIdx)
+            return true
+        }
+        for idx in list.indices {
+            if removeSubtaskRecursive(id: targetID, in: &list[idx].subtasks) {
+                if !list[idx].subtasks.isEmpty && list[idx].subtasks.allSatisfy(\.isCompleted) {
+                    list[idx].isCompleted = true
+                    list[idx].completedAt = Date()
+                }
+                return true
+            }
+        }
+        return false
     }
 
     private func triggerTodoCelebration(
@@ -1178,7 +1417,7 @@ final class GoalStore: ObservableObject {
                 : "✓ 已搞定「\(todo.title)」· 今日还剩 \(summary.remaining) 项"
         } else {
             let doneCount = todo.completedSubtaskCount
-            let totalCount = max(1, todo.subtasks.count)
+            let totalCount = max(1, todo.totalSubtaskLeafCount)
             kind = .increment(stepInStage: doneCount, stageSize: totalCount)
             rarity = .common
             style = .confettiBurst

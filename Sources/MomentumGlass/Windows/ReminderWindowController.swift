@@ -815,14 +815,15 @@ final class ReminderManager {
 
     private func presentTodoSprintCompleted(todo: TodoItem, subtask: TodoSubtask?) {
         let itemTitle = subtask?.title ?? todo.title
+        let parentName = subtask.map { todo.parentTitle(forSubtaskID: $0.id) }
         let subtitle = subtask != nil
-            ? "子任务「\(itemTitle)」（来自 \(todo.title)）已顺利开动，直接点 ✓ 勾掉拿下庆祝？"
+            ? "子任务「\(itemTitle)」（来自 \(parentName ?? todo.title)）已顺利开动，直接点 ✓ 勾掉拿下庆祝？"
             : "「\(todo.title)」已经顺利开动，直接点 ✓ 勾掉拿下庆祝？"
         let prompt = ReminderPrompt(
             reason: .sprintCompleted,
             title: "🎉 2 分钟微启动完成！",
             subtitle: subtitle,
-            target: .todo(todoID: todo.id, subtaskID: subtask?.id, itemTitle: itemTitle, parentTitle: subtask != nil ? todo.title : nil, theme: todo.theme),
+            target: .todo(todoID: todo.id, subtaskID: subtask?.id, itemTitle: itemTitle, parentTitle: parentName, theme: todo.theme),
             showSprintButton: false
         )
         deliver(prompt: prompt, forceVisual: true)
@@ -870,11 +871,10 @@ final class ReminderManager {
 
         let matchedSub: TodoSubtask? = {
             if let sq = subtaskQuery, let uuid = UUID(uuidString: sq) {
-                return todo.subtasks.first(where: { $0.id == uuid })
+                return todo.findSubtask(id: uuid)
             }
             if let sq = subtaskQuery, !sq.isEmpty {
-                return todo.subtasks.first(where: { !$0.isCompleted && $0.title.localizedCaseInsensitiveContains(sq) })
-                    ?? todo.subtasks.first(where: { $0.title.localizedCaseInsensitiveContains(sq) })
+                return todo.allUnfinishedSubtasks().first(where: { $0.subtask.title.localizedCaseInsensitiveContains(sq) })?.subtask
             }
             return todo.nextUnfinishedSubtask
         }()
@@ -895,16 +895,18 @@ final class ReminderManager {
         customSubtitle: String? = nil
     ) -> ReminderPrompt {
         let itemTitle = subtask?.title ?? todo.title
+        let parentName = subtask.map { todo.parentTitle(forSubtaskID: $0.id) }
         let defaultTitle: String
         let defaultSubtitle: String
 
         if let sub = subtask {
+            let parentLabel = parentName ?? todo.title
             if todo.isOneSubtaskAway {
                 defaultTitle = "✨ 差最后 1 个子任务 · \(sub.title)"
-                defaultSubtitle = "来自「\(todo.title)」（\(todo.completedSubtaskCount)/\(todo.subtasks.count)），顺手勾掉直接完成整项任务！"
+                defaultSubtitle = "来自「\(parentLabel)」（\(todo.completedSubtaskCount)/\(todo.totalSubtaskLeafCount)），顺手勾掉直接完成整项任务！"
             } else {
                 defaultTitle = "📌 子任务提醒 · \(sub.title)"
-                defaultSubtitle = "来自「\(todo.title)」（已完成 \(todo.completedSubtaskCount)/\(todo.subtasks.count)），先花 2 分钟推进这一小步？"
+                defaultSubtitle = "来自「\(parentLabel)」（已完成 \(todo.completedSubtaskCount)/\(todo.totalSubtaskLeafCount)），先花 2 分钟推进这一小步？"
             }
         } else {
             let summary = store.todoProgressSummary
@@ -922,7 +924,7 @@ final class ReminderManager {
                 todoID: todo.id,
                 subtaskID: subtask?.id,
                 itemTitle: itemTitle,
-                parentTitle: subtask != nil ? todo.title : nil,
+                parentTitle: parentName,
                 theme: todo.theme
             ),
             showSprintButton: true
@@ -943,9 +945,10 @@ final class ReminderManager {
             return
         }
 
-        // 1.5 检查待办 & 子任务的定时 / 空闲智能提醒（最高优先级，精确到具体子任务）
+        // 1.5 检查待办 & 任意层级子任务的定时 / 空闲智能提醒（最高优先级，精确到具体子任务）
         for todo in store.activeTodos {
-            for sub in todo.subtasks where !sub.isCompleted {
+            for entry in todo.allUnfinishedSubtasks() {
+                let sub = entry.subtask
                 if let at = sub.remindAt, now >= at {
                     store.markSubtaskReminded(todoID: todo.id, subtaskID: sub.id)
                     enqueueOrDeliver(buildTodoPrompt(todo: todo, subtask: sub))
@@ -976,7 +979,7 @@ final class ReminderManager {
             let sGoalID = snoozeGoalID
             clearSnoozeState()
             if let tid = sTodoID, let todo = store.activeTodos.first(where: { $0.id == tid }) {
-                let sub = sSubID.flatMap { sid in todo.subtasks.first(where: { $0.id == sid && !$0.isCompleted }) } ?? todo.nextUnfinishedSubtask
+                let sub = sSubID.flatMap { todo.findSubtask(id: $0) }.flatMap { $0.isCompleted ? nil : $0 } ?? todo.nextUnfinishedSubtask
                 enqueueOrDeliver(buildTodoPrompt(todo: todo, subtask: sub))
                 return
             }
@@ -992,7 +995,7 @@ final class ReminderManager {
             let sGoalID = snoozeGoalID
             clearSnoozeState()
             if let tid = sTodoID, let todo = store.activeTodos.first(where: { $0.id == tid }) {
-                let sub = sSubID.flatMap { sid in todo.subtasks.first(where: { $0.id == sid && !$0.isCompleted }) } ?? todo.nextUnfinishedSubtask
+                let sub = sSubID.flatMap { todo.findSubtask(id: $0) }.flatMap { $0.isCompleted ? nil : $0 } ?? todo.nextUnfinishedSubtask
                 deliver(prompt: buildTodoPrompt(todo: todo, subtask: sub), forceVisual: false)
                 return
             }
@@ -1325,7 +1328,7 @@ final class ReminderManager {
                 store.startMicroSprint(for: goal, seconds: 120)
             case .todo(let todoID, let subtaskID, _, _, _):
                 if let todo = store.todos.first(where: { $0.id == todoID }) {
-                    let sub = subtaskID.flatMap { sid in todo.subtasks.first(where: { $0.id == sid }) }
+                    let sub = subtaskID.flatMap { todo.findSubtask(id: $0) }
                     store.startTodoMicroSprint(todo: todo, subtask: sub, seconds: 120)
                 }
             }

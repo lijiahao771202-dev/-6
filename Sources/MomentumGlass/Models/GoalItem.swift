@@ -517,15 +517,16 @@ struct CelebrationEvent: Identifiable, Equatable {
     let message: String
 }
 
-/// 待办子任务（支持快捷添加 + 独立智能提醒）
+/// 待办子任务（支持无限层级嵌套子任务 + 独立智能日期与提醒）
 struct TodoSubtask: Codable, Identifiable, Equatable {
     let id: UUID
     var title: String
     var isCompleted: Bool
     var completedAt: Date?
-    var remindAt: Date?          // 指定时间触发灵动岛提醒
-    var smartRemindIdle: Bool    // 下次停手空档时智能触发灵动岛提醒
+    var remindAt: Date?          // 指定时间触发提醒
+    var smartRemindIdle: Bool    // 下次停手空档时智能触发提醒
     var lastRemindedAt: Date?
+    var subtasks: [TodoSubtask]  // 嵌套子任务
 
     init(
         id: UUID = UUID(),
@@ -534,7 +535,8 @@ struct TodoSubtask: Codable, Identifiable, Equatable {
         completedAt: Date? = nil,
         remindAt: Date? = nil,
         smartRemindIdle: Bool = false,
-        lastRemindedAt: Date? = nil
+        lastRemindedAt: Date? = nil,
+        subtasks: [TodoSubtask] = []
     ) {
         self.id = id
         self.title = title
@@ -543,10 +545,101 @@ struct TodoSubtask: Codable, Identifiable, Equatable {
         self.remindAt = remindAt
         self.smartRemindIdle = smartRemindIdle
         self.lastRemindedAt = lastRemindedAt
+        self.subtasks = subtasks
     }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, isCompleted, completedAt, remindAt, smartRemindIdle, lastRemindedAt, subtasks
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        isCompleted = try c.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
+        completedAt = try c.decodeIfPresent(Date.self, forKey: .completedAt)
+        remindAt = try c.decodeIfPresent(Date.self, forKey: .remindAt)
+        smartRemindIdle = try c.decodeIfPresent(Bool.self, forKey: .smartRemindIdle) ?? false
+        lastRemindedAt = try c.decodeIfPresent(Date.self, forKey: .lastRemindedAt)
+        subtasks = try c.decodeIfPresent([TodoSubtask].self, forKey: .subtasks) ?? []
+    }
+
+    var hasChildren: Bool { !subtasks.isEmpty }
 
     var hasActiveReminder: Bool {
         !isCompleted && (remindAt != nil || smartRemindIdle)
+    }
+
+    var hasActiveReminderRecursive: Bool {
+        if hasActiveReminder { return true }
+        return subtasks.contains(where: \.hasActiveReminderRecursive)
+    }
+
+    /// 叶子可执行步骤总数（有子任务时统计其子叶，保证进度精准）
+    var leafTotalCount: Int {
+        guard !subtasks.isEmpty else { return 1 }
+        return subtasks.reduce(0) { $0 + $1.leafTotalCount }
+    }
+
+    var leafCompletedCount: Int {
+        guard !subtasks.isEmpty else { return isCompleted ? 1 : 0 }
+        return subtasks.reduce(0) { $0 + $1.leafCompletedCount }
+    }
+
+    var leafRemainingCount: Int {
+        max(0, leafTotalCount - leafCompletedCount)
+    }
+
+    var isOneChildAway: Bool {
+        !isCompleted && leafTotalCount >= 2 && leafRemainingCount == 1
+    }
+
+    /// 包含自身及全部后代的节点行数（供独立窗口高度自适应）
+    var totalNodeCount: Int {
+        1 + subtasks.reduce(0) { $0 + $1.totalNodeCount }
+    }
+
+    func findSubtask(id targetID: UUID) -> TodoSubtask? {
+        if id == targetID { return self }
+        for child in subtasks {
+            if let found = child.findSubtask(id: targetID) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    func findParentTitle(of targetID: UUID, myParentTitle: String) -> String? {
+        if id == targetID { return myParentTitle }
+        for child in subtasks {
+            if let found = child.findParentTitle(of: targetID, myParentTitle: title) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    /// 向下钻取最深一层的下一个未完成可执行子任务及其直接上级名称
+    func nextActionableLeaf(parentTitle: String) -> (subtask: TodoSubtask, parentTitle: String)? {
+        guard !isCompleted else { return nil }
+        if subtasks.isEmpty {
+            return (self, parentTitle)
+        }
+        for child in subtasks where !child.isCompleted {
+            if let found = child.nextActionableLeaf(parentTitle: title) {
+                return found
+            }
+        }
+        return (self, parentTitle)
+    }
+
+    /// 收集所有未完成子任务（含嵌套）及其直接上级名称
+    func collectUnfinished(parentTitle: String, into result: inout [(subtask: TodoSubtask, parentTitle: String)]) {
+        guard !isCompleted else { return }
+        result.append((self, parentTitle))
+        for child in subtasks {
+            child.collectUnfinished(parentTitle: title, into: &result)
+        }
     }
 }
 
@@ -639,23 +732,63 @@ struct TodoItem: Codable, Identifiable, Equatable {
     }
 
     var hasSubtasks: Bool { !subtasks.isEmpty }
-    var completedSubtaskCount: Int { subtasks.filter(\.isCompleted).count }
-    var remainingSubtaskCount: Int { subtasks.filter { !$0.isCompleted }.count }
-    var nextUnfinishedSubtask: TodoSubtask? { subtasks.first(where: { !$0.isCompleted }) }
+    var totalSubtaskLeafCount: Int { subtasks.reduce(0) { $0 + $1.leafTotalCount } }
+    var completedSubtaskCount: Int { subtasks.reduce(0) { $0 + $1.leafCompletedCount } }
+    var remainingSubtaskCount: Int { max(0, totalSubtaskLeafCount - completedSubtaskCount) }
+    var totalVisibleSubtaskRows: Int { subtasks.reduce(0) { $0 + $1.totalNodeCount } }
+
+    var nextUnfinishedSubtask: TodoSubtask? {
+        nextActionableSubtaskWithParent?.subtask
+    }
+
+    var nextActionableSubtaskWithParent: (subtask: TodoSubtask, parentTitle: String)? {
+        for sub in subtasks where !sub.isCompleted {
+            if let found = sub.nextActionableLeaf(parentTitle: title) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    func findSubtask(id targetID: UUID) -> TodoSubtask? {
+        for sub in subtasks {
+            if let found = sub.findSubtask(id: targetID) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    func parentTitle(forSubtaskID targetID: UUID) -> String {
+        for sub in subtasks {
+            if let found = sub.findParentTitle(of: targetID, myParentTitle: title) {
+                return found
+            }
+        }
+        return title
+    }
+
+    func allUnfinishedSubtasks() -> [(subtask: TodoSubtask, parentTitle: String)] {
+        var result: [(subtask: TodoSubtask, parentTitle: String)] = []
+        for sub in subtasks {
+            sub.collectUnfinished(parentTitle: title, into: &result)
+        }
+        return result
+    }
 
     var subtaskProgress: Double {
         guard !subtasks.isEmpty else { return isCompleted ? 1.0 : 0.0 }
-        return Double(completedSubtaskCount) / Double(subtasks.count)
+        return Double(completedSubtaskCount) / Double(max(1, totalSubtaskLeafCount))
     }
 
     var isOneSubtaskAway: Bool {
-        !isCompleted && subtasks.count >= 2 && remainingSubtaskCount == 1
+        !isCompleted && totalSubtaskLeafCount >= 2 && remainingSubtaskCount == 1
     }
 
     var hasActiveReminder: Bool {
         if isCompleted { return false }
         if remindAt != nil || smartRemindIdle { return true }
-        return subtasks.contains(where: \.hasActiveReminder)
+        return subtasks.contains(where: \.hasActiveReminderRecursive)
     }
 }
 

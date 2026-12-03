@@ -51,6 +51,25 @@ final class AppCoordinator: ObservableObject {
             let goal = query["goal"]
             reminderManager.showAgentReminder(title: title, subtitle: subtitle, goalIDString: goal)
 
+        case "remind-todo":
+            store.reloadFromDisk()
+            let title = (query["title"] ?? "").replacingOccurrences(of: "+", with: " ")
+            let subtitle = (query["subtitle"] ?? "").replacingOccurrences(of: "+", with: " ")
+            let todoQuery = query["todo"]
+            let subtaskQuery = query["subtask"]
+            reminderManager.showAgentTodoReminder(title: title, subtitle: subtitle, todoQuery: todoQuery, subtaskQuery: subtaskQuery)
+
+        case "complete-todo":
+            store.reloadFromDisk()
+            let parts = url.path.split(separator: "/").map(String.init)
+            if let first = parts.first, let todoID = UUID(uuidString: first) {
+                if parts.count >= 2, let subID = UUID(uuidString: parts[1]) {
+                    store.toggleSubtask(todoID: todoID, subtaskID: subID)
+                } else {
+                    store.toggleTodo(id: todoID)
+                }
+            }
+
         case "increment":
             let idString = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if let uuid = UUID(uuidString: idString) {
@@ -94,6 +113,18 @@ final class AppCoordinator: ObservableObject {
 
         store.onDetachedGroupWindowsChanged = { [weak self] ids in
             self?.widgetManager.syncDetachedGroupWindows(ids)
+        }
+
+        store.onDetachedTodoWindowChanged = { [weak self] detached in
+            self?.widgetManager.syncDetachedTodoWindow(detached)
+        }
+
+        store.onDetachedTodoItemWindowsChanged = { [weak self] ids in
+            self?.widgetManager.syncDetachedTodoItemWindows(ids)
+        }
+
+        store.onDetachedTodoCategoryWindowsChanged = { [weak self] ids in
+            self?.widgetManager.syncDetachedTodoCategoryWindows(ids)
         }
 
         widgetManager.start()

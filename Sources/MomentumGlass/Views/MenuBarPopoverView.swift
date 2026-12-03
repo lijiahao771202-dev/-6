@@ -43,6 +43,7 @@ struct MenuBarPopoverView: View {
                     existingGoal: nil,
                     groups: store.groups,
                     defaultParentGroupID: newGoalDefaultParentID,
+                    recommendedTheme: store.recommendedDistinctTheme(forParentGroupID: newGoalDefaultParentID),
                     onSave: { parentID, title, unit, icon, _, target, stage, step, daily, inputMode, isUnlimited, theme in
                         store.addGoal(
                             parentGroupID: parentID,
@@ -103,6 +104,10 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 14.5, weight: .bold, design: .rounded))
 
                 Spacer()
+
+                actionPillButton(title: "质变图", icon: "chart.xyaxis.line") {
+                    CompoundEffectWindowController.shared.open(store: store, goalID: store.activeGoalID)
+                }
 
                 actionPillButton(title: "大目标", icon: "folder.badge.plus") {
                     isCreatingGroup = true
@@ -651,11 +656,11 @@ struct MenuBarPopoverView: View {
                 }
 
                 toggleChip(
-                    title: store.windowLevelMode.displayName,
-                    icon: store.windowLevelMode == .floating ? "pin.fill" : "pin",
-                    isOn: store.windowLevelMode == .floating
+                    title: "独立待办",
+                    icon: "checklist",
+                    isOn: store.detachTodoWindow
                 ) {
-                    store.windowLevelMode = (store.windowLevelMode == .desktop) ? .floating : .desktop
+                    store.detachTodoWindow.toggle()
                 }
 
                 toggleChip(

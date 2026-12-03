@@ -3,8 +3,11 @@ import SwiftUI
 struct DesktopWidgetView: View {
     @ObservedObject var store: GoalStore
     @ObservedObject var instance: DesktopWidgetInstanceState
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showTopBar = false
     @State private var hideTopBarWorkItem: DispatchWorkItem?
+    @State private var isPillQuickCheckHovering = false
+    @State private var pillAlmostFullPulse = false
 
     private var isMini: Bool {
         instance.shouldRenderAsMiniPill
@@ -15,10 +18,35 @@ struct DesktopWidgetView: View {
         return store.group(for: gid)
     }
 
+    private var pinnedTodo: TodoItem? {
+        guard let tid = instance.pinnedTodoID else { return nil }
+        return store.todos.first(where: { $0.id == tid })
+    }
+
+    private var pinnedTodoCategory: TodoCategory? {
+        guard let cid = instance.pinnedTodoCategoryID else { return nil }
+        return store.todoCategory(for: cid)
+    }
+
+    private var effectiveTodoFilter: TodoCategoryFilter {
+        if let cid = instance.pinnedTodoCategoryID {
+            return .category(cid)
+        }
+        return instance.activeTodoFilter
+    }
+
+    private var activeTodoCategoryInFilter: TodoCategory? {
+        if let cat = pinnedTodoCategory { return cat }
+        if case .category(let cid) = instance.activeTodoFilter {
+            return store.todoCategory(for: cid)
+        }
+        return nil
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let fullWidth = max(276, geo.size.width - 40)
-            let fullHeight = max(140, geo.size.height - 40)
+            let fullWidth = max(246, geo.size.width - 40)
+            let fullHeight = max(106, geo.size.height - 40)
             let cardWidth: CGFloat = isMini ? 216 : fullWidth
             let cardHeight: CGFloat = isMini ? 50 : fullHeight
 
@@ -91,72 +119,208 @@ struct DesktopWidgetView: View {
         }
     }
 
-    /// 智能灵动胶囊（Apple Live Activity 质感：实心发光图标球 + 智能动态副标题 + 底部贯穿微光进度条 + 左右视觉平衡）
+    private var isTodoSurface: Bool {
+        instance.isPinnedTodoWindow
+            || instance.pinnedTodoID != nil
+            || instance.pinnedTodoCategoryID != nil
+            || (pinnedGroup == nil && store.displayMode == .todos)
+    }
+
+    /// 计算当前 Todo 灵动胶囊的焦点可执行任务（优先即将到点的提醒 > 置顶/首个未完成任务的下一个子任务）
+    private func currentTodoFocusTarget() -> (todo: TodoItem, subtask: TodoSubtask?, reminderDate: Date?)? {
+        let candidates: [TodoItem]
+        if let todo = pinnedTodo {
+            candidates = todo.isCompleted ? [] : [todo]
+        } else {
+            candidates = store.activeTodos(matching: effectiveTodoFilter)
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        // 1. 优先展示设有定时提醒且最早到点的子任务/待办
+        var earliestReminder: (todo: TodoItem, sub: TodoSubtask?, date: Date)?
+        for t in candidates {
+            for s in t.subtasks where !s.isCompleted {
+                if let at = s.remindAt {
+                    if earliestReminder == nil || at < earliestReminder!.date {
+                        earliestReminder = (t, s, at)
+                    }
+                }
+            }
+            if let at = t.remindAt {
+                if earliestReminder == nil || at < earliestReminder!.date {
+                    earliestReminder = (t, t.nextUnfinishedSubtask, at)
+                }
+            }
+        }
+        if let rem = earliestReminder {
+            return (rem.todo, rem.sub, rem.date)
+        }
+
+        // 2. 否则聚焦当前分类下第一条待办（有子任务则直指下一个子任务）
+        let first = candidates[0]
+        return (first, first.nextUnfinishedSubtask, nil)
+    }
+
+    private var todoPillProgressInfo: (done: Int, total: Int, progress: Double, remaining: Int) {
+        if let todo = pinnedTodo {
+            if todo.hasSubtasks {
+                return (todo.completedSubtaskCount, todo.subtasks.count, todo.subtaskProgress, todo.remainingSubtaskCount)
+            }
+            return (todo.isCompleted ? 1 : 0, 1, todo.isCompleted ? 1.0 : 0.0, todo.isCompleted ? 0 : 1)
+        }
+        return store.todoProgressSummary(matching: effectiveTodoFilter)
+    }
+
+    /// 智能灵动胶囊（Todo 专属适配：分类同步 + 左侧圆球一键直勾 + 焦点子任务/提醒倒计时 + 底部迷你分段条）
     private var miniPillInnerContent: some View {
-        let targetGroup: GoalGroup? = pinnedGroup ?? (store.displayMode == .focusGroup ? store.activeGroup : nil)
-        let theme: GoalTheme = targetGroup?.theme ?? store.activeGoal?.theme ?? .glacier
+        let targetGroup: GoalGroup? = isTodoSurface ? nil : (pinnedGroup ?? (store.displayMode == .focusGroup ? store.activeGroup : nil))
+        let todoStats = todoPillProgressInfo
+        let todoAllCleared = isTodoSurface && todoStats.total > 0 && todoStats.remaining == 0
+        let todoAlmostFull = isTodoSurface && todoStats.total >= 2 && todoStats.remaining == 1
+        let focusTarget = isTodoSurface ? currentTodoFocusTarget() : nil
+
+        let theme: GoalTheme = {
+            if todoAllCleared { return .emerald }
+            if let todo = pinnedTodo { return todo.theme }
+            if let cat = activeTodoCategoryInFilter { return cat.theme }
+            if isTodoSurface { return .glacier }
+            return targetGroup?.theme ?? store.activeGoal?.theme ?? .glacier
+        }()
         let progress: Double = {
             if store.isMicroSprintActive {
                 let done = Double(store.microSprintTotalSeconds - store.microSprintRemainingSeconds)
                 return max(0.05, min(1.0, done / Double(max(1, store.microSprintTotalSeconds))))
             }
+            if isTodoSurface {
+                return todoStats.progress
+            }
             if let g = targetGroup { return store.groupProgress(for: g.id) }
             return store.activeGoal?.overallProgress ?? 0
         }()
         let iconName: String = {
+            if todoAllCleared { return "checkmark.seal.fill" }
+            if isTodoSurface { return "checklist" }
             if let g = targetGroup { return g.icon }
             return store.activeGoal?.icon ?? "sparkles"
         }()
         let mainTitle: String = {
+            if let todo = pinnedTodo { return todo.title }
+            if isTodoSurface {
+                // 若焦点是子任务，顶部主标题直接显示它的上级任务（如「开题报告」），避免只看子任务不知归属谁！
+                if let focus = focusTarget, focus.subtask != nil {
+                    return focus.todo.title
+                }
+                if let cat = activeTodoCategoryInFilter { return cat.name }
+                if effectiveTodoFilter == .uncategorized { return "未分类" }
+                return "今日待办"
+            }
             if let g = targetGroup { return g.title }
             return store.activeGoal?.title ?? "Momentum"
         }()
+        // 当主标题显示上级任务时，旁边用极简小胶囊保留分类归属（如：开题报告 [研究生]）
+        let pillCategoryBadge: String? = {
+            guard isTodoSurface, pinnedTodo == nil, let focus = focusTarget, focus.subtask != nil else { return nil }
+            if let cat = activeTodoCategoryInFilter { return cat.name }
+            if let todoCat = store.todoCategory(for: focus.todo.categoryID) { return todoCat.name }
+            return nil
+        }()
         let metricText: String = {
+            if isTodoSurface {
+                if todoAllCleared { return "✓" }
+                return "\(todoStats.done)/\(todoStats.total)"
+            }
             if let g = targetGroup { return store.groupPercentageText(for: g.id) }
             if let goal = store.activeGoal {
                 return goal.isUnlimited ? "\(goal.currentCount)" : goal.percentageText
             }
             return "0%"
         }()
-        let smartSubtitle: String = smartPillSubtitle(targetGroup: targetGroup)
+        let smartSubtitle: String = smartPillSubtitle(targetGroup: targetGroup, focusTarget: focusTarget, todoStats: todoStats)
+        let almostFullTextColor = colorScheme == .dark ? Color.orange : Color(red: 0.78, green: 0.34, blue: 0.02)
+        let metricAccentColor = todoAlmostFull ? almostFullTextColor : theme.readableAccent(for: colorScheme)
 
         return ZStack(alignment: .bottom) {
             HStack(spacing: 10) {
-                // 左侧：饱满实心液态渐变图标球
-                ZStack {
-                    Circle()
-                        .fill(theme.gradient)
-                        .frame(width: 30, height: 30)
-                        .shadow(color: theme.primaryColor.opacity(0.45), radius: 5, y: 1)
-                    Image(systemName: iconName)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.white)
+                // 左侧：Todo 胶囊支持悬停变 ✓ 一键直接打钩，不用展开窗口！
+                if isTodoSurface, let focus = focusTarget {
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                            if let sub = focus.subtask {
+                                store.toggleSubtask(todoID: focus.todo.id, subtaskID: sub.id)
+                            } else {
+                                store.toggleTodo(id: focus.todo.id)
+                            }
+                        }
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(isPillQuickCheckHovering ? GoalTheme.emerald.gradient : theme.gradient)
+                                .frame(width: 30, height: 30)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(Color.white.opacity(isPillQuickCheckHovering ? 0.85 : 0.25), lineWidth: isPillQuickCheckHovering ? 1.8 : 0.8)
+                                )
+                                .shadow(color: (isPillQuickCheckHovering ? GoalTheme.emerald.primaryColor : theme.primaryColor).opacity(0.48), radius: isPillQuickCheckHovering ? 7 : 5, y: 1)
+
+                            Image(systemName: isPillQuickCheckHovering ? "checkmark" : iconName)
+                                .font(.system(size: isPillQuickCheckHovering ? 13.5 : 12.5, weight: .heavy))
+                                .foregroundStyle(.white)
+                                .contentTransition(.symbolEffect(.replace))
+                        }
+                        .scaleEffect(isPillQuickCheckHovering ? 1.09 : 1.0)
+                        .animation(.spring(response: 0.22, dampingFraction: 0.65), value: isPillQuickCheckHovering)
+                        .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        isPillQuickCheckHovering = hovering
+                    }
+                    .help("点击直接完成「\(focus.subtask?.title ?? focus.todo.title)」")
+                } else {
+                    ZStack {
+                        Circle()
+                            .fill(theme.gradient)
+                            .frame(width: 30, height: 30)
+                            .shadow(color: theme.primaryColor.opacity(0.45), radius: 5, y: 1)
+                        Image(systemName: iconName)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
                 }
 
-                // 中间：标题 + 智能动态副标题
+                // 中间：标题 (+ 分类小标签) + 智能动态副标题
                 VStack(alignment: .leading, spacing: 1.5) {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Text(mainTitle)
-                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                            .font(.system(size: 12.5, weight: .bold, design: .rounded))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
 
-                        if store.isFeverModeActive {
+                        if let catName = pillCategoryBadge {
+                            Text(catName)
+                                .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(theme.readableAccent(for: colorScheme))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(theme.primaryColor.opacity(colorScheme == .dark ? 0.24 : 0.16), in: Capsule())
+                                .lineLimit(1)
+                        } else if !isTodoSurface && store.isFeverModeActive {
                             Text("🔥")
                                 .font(.system(size: 10.5))
                         }
 
-                        Spacer(minLength: 4)
+                        Spacer(minLength: 3)
 
                         Text(metricText)
-                            .font(.system(size: 13, weight: .heavy, design: .rounded))
+                            .font(.system(size: 12.5, weight: .heavy, design: .rounded))
                             .monospacedDigit()
-                            .foregroundStyle(theme.primaryColor)
+                            .foregroundStyle(metricAccentColor)
+                            .layoutPriority(1)
                     }
 
                     Text(smartSubtitle)
-                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(todoAlmostFull ? almostFullTextColor : .secondary)
                         .lineLimit(1)
                 }
             }
@@ -164,30 +328,69 @@ struct DesktopWidgetView: View {
             .padding(.bottom, 4)
             .frame(width: 216, height: 50)
 
-            // 底部贯穿内边缘的极细液态微光进度线（优雅直观，绝不显得像坏掉的小点）
-            GeometryReader { barGeo in
-                let w = barGeo.size.width
-                let clamped = max(0, min(1, progress))
-                let fillW = clamped > 0 ? max(16, w * clamped) : 0
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.08))
-                    if fillW > 0 {
-                        Capsule()
-                            .fill(theme.gradient)
-                            .frame(width: fillW)
-                            .shadow(color: theme.primaryColor.opacity(0.6), radius: 3)
+            // 底部进度线：Todo 胶囊在 2~10 项时自动升级为「迷你分段发光条」（剩 1 格呼吸召唤！）
+            if isTodoSurface && todoStats.total >= 2 && todoStats.total <= 10 {
+                HStack(spacing: 3) {
+                    ForEach(0..<todoStats.total, id: \.self) { idx in
+                        let filled = idx < todoStats.done
+                        let isFinalEmpty = todoAlmostFull && !filled
+                        Capsule(style: .continuous)
+                            .fill(
+                                filled
+                                    ? AnyShapeStyle(theme.gradient)
+                                    : AnyShapeStyle(isFinalEmpty
+                                        ? Color.orange.opacity(pillAlmostFullPulse ? 0.65 : 0.22)
+                                        : Color.primary.opacity(0.10))
+                            )
+                            .frame(height: 3)
+                            .shadow(
+                                color: filled
+                                    ? theme.primaryColor.opacity(0.55)
+                                    : (isFinalEmpty ? Color.orange.opacity(pillAlmostFullPulse ? 0.65 : 0.15) : .clear),
+                                radius: 2.5
+                            )
                     }
                 }
+                .padding(.horizontal, 22)
+                .padding(.bottom, 3.5)
+                .task(id: todoAlmostFull) {
+                    if !todoAlmostFull {
+                        pillAlmostFullPulse = false
+                        return
+                    }
+                    withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+                        pillAlmostFullPulse = true
+                    }
+                }
+            } else {
+                GeometryReader { barGeo in
+                    let w = barGeo.size.width
+                    let clamped = max(0, min(1, progress))
+                    let fillW = clamped > 0 ? max(16, w * clamped) : 0
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.08))
+                        if fillW > 0 {
+                            Capsule()
+                                .fill(theme.gradient)
+                                .frame(width: fillW)
+                                .shadow(color: theme.primaryColor.opacity(0.6), radius: 3)
+                        }
+                    }
+                }
+                .frame(height: 3)
+                .padding(.horizontal, 22)
+                .padding(.bottom, 3.5)
             }
-            .frame(height: 3)
-            .padding(.horizontal, 22)
-            .padding(.bottom, 3.5)
         }
         .frame(width: 216, height: 50)
     }
 
-    /// 智能计算胶囊最有激励感的一句实时副标题（支持 2 分钟冲刺、Snooze 约定、极静提醒、今日差额、临门一脚）
-    private func smartPillSubtitle(targetGroup: GoalGroup?) -> String {
+    /// 智能计算胶囊最有激励感的一句实时副标题（支持 2 分钟冲刺、Snooze 约定、Todo 焦点子任务/提醒倒计时、临门一脚）
+    private func smartPillSubtitle(
+        targetGroup: GoalGroup?,
+        focusTarget: (todo: TodoItem, subtask: TodoSubtask?, reminderDate: Date?)?,
+        todoStats: (done: Int, total: Int, progress: Double, remaining: Int)
+    ) -> String {
         if store.isMicroSprintActive {
             let m = store.microSprintRemainingSeconds / 60
             let s = store.microSprintRemainingSeconds % 60
@@ -203,6 +406,29 @@ struct DesktopWidgetView: View {
         if let target = store.snoozeTargetDate {
             let mins = max(1, Int(ceil(target.timeIntervalSinceNow / 60.0)))
             return "⏳ \(mins)m 后提醒 \(store.snoozeGoalTitle ?? "")"
+        }
+
+        if isTodoSurface {
+            if todoStats.total == 0 {
+                return "右侧悬停展开 · 记下第 1 件"
+            }
+            if todoStats.remaining == 0 {
+                return "🏆 已全部清零！"
+            }
+            if let focus = focusTarget {
+                let focusName = focus.subtask?.title ?? focus.todo.title
+                if let date = focus.reminderDate {
+                    let smartDate = SmartDateParser.formatSmartTag(for: date, compact: true)
+                    return "🔔 \(smartDate) · \(focusName)"
+                }
+                if todoStats.remaining == 1 {
+                    return focus.subtask != nil ? "🔥 ↳ \(focusName)" : "🔥 差1项 · \(focusName)"
+                }
+                if focus.subtask != nil {
+                    return "↳ \(focusName)"
+                }
+                return "📌 \(focusName)"
+            }
         }
 
         let candidates: [GoalItem] = targetGroup.map { store.childGoals(of: $0.id) } ?? store.goals
@@ -246,10 +472,28 @@ struct DesktopWidgetView: View {
             }
             .frame(height: 26)
 
-            if let group = pinnedGroup {
+            if let todo = pinnedTodo {
+                // 单条待办任务独立桌面小组件视图
+                SingleTodoWindowView(todo: todo, store: store)
+            } else if let cat = pinnedTodoCategory {
+                // 单个待办分类专属独立桌面小组件视图（如独立弹出的「研究生」待办窗）
+                DesktopTodoView(
+                    store: store,
+                    selectedFilter: $instance.activeTodoFilter,
+                    isDetachedWindow: true,
+                    pinnedCategoryID: cat.id
+                )
+            } else if instance.isPinnedTodoWindow {
+                // 「今日待办」独立桌面小组件视图
+                DesktopTodoView(
+                    store: store,
+                    selectedFilter: $instance.activeTodoFilter,
+                    isDetachedWindow: true
+                )
+            } else if let group = pinnedGroup {
                 // 专属大目标独立小组件视图
                 pinnedGroupContent(group: group)
-            } else if store.goals.isEmpty && store.groups.isEmpty {
+            } else if store.goals.isEmpty && store.groups.isEmpty && store.displayMode != .todos {
                 Text("请在顶部菜单栏添加上位大目标或独立目标")
                     .font(.system(size: 12.5, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
@@ -259,6 +503,12 @@ struct DesktopWidgetView: View {
                 switch store.displayMode {
                 case .focusGroup:
                     focusGroupContent
+                case .todos:
+                    DesktopTodoView(
+                        store: store,
+                        selectedFilter: $instance.activeTodoFilter,
+                        isDetachedWindow: false
+                    )
                 case .overview:
                     overviewContent
                 case .allExpanded:
@@ -289,17 +539,31 @@ struct DesktopWidgetView: View {
                     .font(.system(size: 10.5, weight: .bold, design: .rounded))
                     .foregroundStyle(.orange)
             } else {
-                Image(systemName: "drop.fill")
+                let statusColor = pinnedTodo?.theme.primaryColor
+                    ?? activeTodoCategoryInFilter?.theme.primaryColor
+                    ?? (isTodoSurface ? GoalTheme.glacier.primaryColor : (pinnedGroup?.theme.primaryColor ?? store.activeGroup?.theme.primaryColor ?? GoalTheme.glacier.primaryColor))
+                Image(systemName: isTodoSurface ? "checklist" : "drop.fill")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle((pinnedGroup?.theme.primaryColor ?? store.activeGroup?.theme.primaryColor ?? GoalTheme.glacier.primaryColor).opacity(0.85))
-                Text(pinnedGroup != nil ? "Momentum · 专注" : "Momentum")
+                    .foregroundStyle(statusColor.opacity(0.85))
+                Text(
+                    pinnedTodo != nil ? "Momentum · 任务"
+                        : (activeTodoCategoryInFilter.map { "Momentum · \($0.name)" }
+                            ?? (instance.isPinnedTodoWindow ? "Momentum · 待办"
+                                : (pinnedGroup != nil ? "Momentum · 专注" : "Momentum")))
+                )
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(.primary.opacity(0.62))
             }
 
             Spacer()
 
-            if store.totalTodayAllGoals > 0 {
+            if isTodoSurface {
+                let s = todoPillProgressInfo
+                Text(s.total > 0 ? "待办 \(s.done)/\(s.total)" : "记下第 1 件待办")
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            } else if store.totalTodayAllGoals > 0 {
                 Text("今日 +\(store.totalTodayAllGoals)")
                     .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                     .monospacedDigit()
@@ -317,7 +581,46 @@ struct DesktopWidgetView: View {
 
     private var topBar: some View {
         HStack(spacing: 6) {
-            if let group = pinnedGroup {
+            if let todo = pinnedTodo {
+                HStack(spacing: 5) {
+                    Image(systemName: "checklist")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(todo.theme.primaryColor)
+                    Text("独立任务 · \(todo.title)")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+            } else if let cat = pinnedTodoCategory {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(cat.theme.primaryColor)
+                        .frame(width: 6.5, height: 6.5)
+                    Text("独立待办 · \(cat.name)")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+            } else if instance.isPinnedTodoWindow {
+                HStack(spacing: 5) {
+                    Image(systemName: "checklist")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(activeTodoCategoryInFilter?.theme.primaryColor ?? GoalTheme.glacier.primaryColor)
+                    Text(activeTodoCategoryInFilter.map { "独立待办 · \($0.name)" } ?? "独立待办 · 全部")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+            } else if let group = pinnedGroup {
                 HStack(spacing: 5) {
                     Image(systemName: "macwindow")
                         .font(.system(size: 10, weight: .bold))
@@ -331,16 +634,16 @@ struct DesktopWidgetView: View {
                 .padding(.vertical, 3.5)
                 .background(Color.primary.opacity(0.06), in: Capsule())
             } else {
-                HStack(spacing: 3) {
+                HStack(spacing: 2) {
                     ForEach(DesktopDisplayMode.allCases) { mode in
                         let isSelected = store.displayMode == mode
                         Button {
                             store.displayMode = mode
                         } label: {
                             Text(mode.displayName)
-                                .font(.system(size: 11, weight: isSelected ? .bold : .medium, design: .rounded))
+                                .font(.system(size: 10.5, weight: isSelected ? .bold : .medium, design: .rounded))
                                 .foregroundStyle(isSelected ? .primary : .secondary)
-                                .padding(.horizontal, 9)
+                                .padding(.horizontal, 7.5)
                                 .padding(.vertical, 4)
                                 .background(
                                     Capsule(style: .continuous)
@@ -357,21 +660,31 @@ struct DesktopWidgetView: View {
             Spacer()
 
             HStack(spacing: 5) {
-                LiquidIconButton(
-                    systemName: "plus",
-                    help: "快速新建目标"
-                ) {
-                    let parentID = pinnedGroup?.id ?? (store.displayMode == .focusGroup ? store.activeGroup?.id : nil)
-                    GoalEditorWindowController.shared.openEditor(
-                        store: store,
-                        existingGoal: nil,
-                        defaultParentGroupID: parentID
-                    )
+                if !instance.isPinnedTodoWindow && instance.pinnedTodoID == nil && instance.pinnedTodoCategoryID == nil {
+                    LiquidIconButton(
+                        systemName: "plus",
+                        tint: (store.displayMode == .todos && store.showTodoQuickAdd) ? GoalTheme.glacier.primaryColor : nil,
+                        help: store.displayMode == .todos ? "展开 / 收起添加待办输入框" : "快速新建目标"
+                    ) {
+                        if store.displayMode == .todos {
+                            NSApp.activate(ignoringOtherApps: true)
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                                store.showTodoQuickAdd.toggle()
+                            }
+                        } else {
+                            let parentID = pinnedGroup?.id ?? (store.displayMode == .focusGroup ? store.activeGroup?.id : nil)
+                            GoalEditorWindowController.shared.openEditor(
+                                store: store,
+                                existingGoal: nil,
+                                defaultParentGroupID: parentID
+                            )
+                        }
+                    }
                 }
 
                 LiquidIconButton(
                     systemName: instance.isMiniPillMode ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left",
-                    tint: instance.isMiniPillMode ? (pinnedGroup?.theme.primaryColor ?? store.activeGroup?.theme.primaryColor ?? .accentColor) : nil,
+                    tint: instance.isMiniPillMode ? (pinnedTodo?.theme.primaryColor ?? activeTodoCategoryInFilter?.theme.primaryColor ?? pinnedGroup?.theme.primaryColor ?? store.activeGroup?.theme.primaryColor ?? .accentColor) : nil,
                     help: instance.isMiniPillMode ? "当前：灵动胶囊（悬停展开，点击锁定常驻展开）" : "切换为灵动小胶囊模式"
                 ) {
                     instance.isMiniPillMode.toggle()
@@ -379,20 +692,20 @@ struct DesktopWidgetView: View {
 
                 LiquidIconButton(
                     systemName: instance.windowLevelMode == .floating ? "pin.fill" : "pin",
-                    tint: instance.windowLevelMode == .floating ? (pinnedGroup?.theme.primaryColor ?? store.activeGroup?.theme.primaryColor ?? .accentColor) : nil,
+                    tint: instance.windowLevelMode == .floating ? (pinnedTodo?.theme.primaryColor ?? activeTodoCategoryInFilter?.theme.primaryColor ?? pinnedGroup?.theme.primaryColor ?? store.activeGroup?.theme.primaryColor ?? .accentColor) : nil,
                     help: instance.windowLevelMode == .floating ? "当前：悬浮置顶（点击贴合桌面）" : "当前：贴合桌面（点击悬浮置顶）"
                 ) {
                     let next: WidgetWindowLevelMode = (instance.windowLevelMode == .desktop) ? .floating : .desktop
                     instance.windowLevelMode = next
-                    if instance.pinnedGroupID == nil {
+                    if !instance.isDetachedWindow {
                         store.windowLevelMode = next
                     }
                 }
 
-                if instance.pinnedGroupID != nil {
+                if instance.isDetachedWindow {
                     LiquidIconButton(
                         systemName: "xmark",
-                        help: "关闭此大目标独立窗口"
+                        help: instance.pinnedTodoID != nil ? "关闭此任务独立窗口" : (instance.pinnedTodoCategoryID != nil ? "关闭此分类独立窗口" : (instance.isPinnedTodoWindow ? "关闭独立待办窗口" : "关闭此大目标独立窗口"))
                     ) {
                         instance.onCloseRequested?()
                     }
@@ -838,6 +1151,21 @@ private struct GoalRowCard: View {
                 Spacer(minLength: 4)
 
                 if isRowHovering {
+                    Button {
+                        CompoundEffectWindowController.shared.open(
+                            store: store,
+                            goalID: goal.id
+                        )
+                    } label: {
+                        Image(systemName: "chart.xyaxis.line")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(accent)
+                            .frame(width: 19, height: 19)
+                            .background(goal.theme.primaryColor.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("查看积累效应与质变曲线")
+
                     Button {
                         GoalEditorWindowController.shared.openEditor(
                             store: store,

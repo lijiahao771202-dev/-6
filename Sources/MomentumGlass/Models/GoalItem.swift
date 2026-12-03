@@ -517,9 +517,152 @@ struct CelebrationEvent: Identifiable, Equatable {
     let message: String
 }
 
-/// 桌面小组件的 3 种展示视图模式
+/// 待办子任务（支持快捷添加 + 独立智能提醒）
+struct TodoSubtask: Codable, Identifiable, Equatable {
+    let id: UUID
+    var title: String
+    var isCompleted: Bool
+    var completedAt: Date?
+    var remindAt: Date?          // 指定时间触发灵动岛提醒
+    var smartRemindIdle: Bool    // 下次停手空档时智能触发灵动岛提醒
+    var lastRemindedAt: Date?
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        isCompleted: Bool = false,
+        completedAt: Date? = nil,
+        remindAt: Date? = nil,
+        smartRemindIdle: Bool = false,
+        lastRemindedAt: Date? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.isCompleted = isCompleted
+        self.completedAt = completedAt
+        self.remindAt = remindAt
+        self.smartRemindIdle = smartRemindIdle
+        self.lastRemindedAt = lastRemindedAt
+    }
+
+    var hasActiveReminder: Bool {
+        !isCompleted && (remindAt != nil || smartRemindIdle)
+    }
+}
+
+/// 待办专属分类（与长期量化大目标 GoalGroup 彻底分离，如：科研 / 工作 / 生活）
+struct TodoCategory: Codable, Identifiable, Equatable {
+    let id: UUID
+    var name: String
+    var theme: GoalTheme
+    var createdAt: Date
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        theme: GoalTheme = .glacier,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.theme = theme
+        self.createdAt = createdAt
+    }
+}
+
+/// 待办任务（桌面「待办」Tab，支持独立分类、快捷子任务与智能提醒）
+struct TodoItem: Codable, Identifiable, Equatable {
+    let id: UUID
+    var title: String
+    var isCompleted: Bool
+    var isPinned: Bool
+    var theme: GoalTheme
+    var categoryID: UUID?
+    var linkedGroupID: UUID?
+    var subtasks: [TodoSubtask]
+    var remindAt: Date?
+    var smartRemindIdle: Bool
+    var lastRemindedAt: Date?
+    var createdAt: Date
+    var completedAt: Date?
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        isCompleted: Bool = false,
+        isPinned: Bool = false,
+        theme: GoalTheme = .glacier,
+        categoryID: UUID? = nil,
+        linkedGroupID: UUID? = nil,
+        subtasks: [TodoSubtask] = [],
+        remindAt: Date? = nil,
+        smartRemindIdle: Bool = false,
+        lastRemindedAt: Date? = nil,
+        createdAt: Date = Date(),
+        completedAt: Date? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.isCompleted = isCompleted
+        self.isPinned = isPinned
+        self.theme = theme
+        self.categoryID = categoryID
+        self.linkedGroupID = linkedGroupID
+        self.subtasks = subtasks
+        self.remindAt = remindAt
+        self.smartRemindIdle = smartRemindIdle
+        self.lastRemindedAt = lastRemindedAt
+        self.createdAt = createdAt
+        self.completedAt = completedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, isCompleted, isPinned, theme, categoryID, linkedGroupID
+        case subtasks, remindAt, smartRemindIdle, lastRemindedAt, createdAt, completedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        isCompleted = try c.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        theme = try c.decodeIfPresent(GoalTheme.self, forKey: .theme) ?? .glacier
+        categoryID = try c.decodeIfPresent(UUID.self, forKey: .categoryID)
+        linkedGroupID = try c.decodeIfPresent(UUID.self, forKey: .linkedGroupID)
+        subtasks = try c.decodeIfPresent([TodoSubtask].self, forKey: .subtasks) ?? []
+        remindAt = try c.decodeIfPresent(Date.self, forKey: .remindAt)
+        smartRemindIdle = try c.decodeIfPresent(Bool.self, forKey: .smartRemindIdle) ?? false
+        lastRemindedAt = try c.decodeIfPresent(Date.self, forKey: .lastRemindedAt)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        completedAt = try c.decodeIfPresent(Date.self, forKey: .completedAt)
+    }
+
+    var hasSubtasks: Bool { !subtasks.isEmpty }
+    var completedSubtaskCount: Int { subtasks.filter(\.isCompleted).count }
+    var remainingSubtaskCount: Int { subtasks.filter { !$0.isCompleted }.count }
+    var nextUnfinishedSubtask: TodoSubtask? { subtasks.first(where: { !$0.isCompleted }) }
+
+    var subtaskProgress: Double {
+        guard !subtasks.isEmpty else { return isCompleted ? 1.0 : 0.0 }
+        return Double(completedSubtaskCount) / Double(subtasks.count)
+    }
+
+    var isOneSubtaskAway: Bool {
+        !isCompleted && subtasks.count >= 2 && remainingSubtaskCount == 1
+    }
+
+    var hasActiveReminder: Bool {
+        if isCompleted { return false }
+        if remindAt != nil || smartRemindIdle { return true }
+        return subtasks.contains(where: \.hasActiveReminder)
+    }
+}
+
+/// 桌面小组件的 4 种展示视图模式
 enum DesktopDisplayMode: String, Codable, CaseIterable, Identifiable {
     case focusGroup     // 聚焦一个上位大目标（含其全部子项，可切换其他大目标）
+    case todos          // 今日待办（支持快捷添加子任务 + 智能提醒）
     case overview       // 总览全部上位大目标 + 独立目标
     case allExpanded    // 全部展开（所有大目标+子项+独立目标一览无余）
 
@@ -528,6 +671,7 @@ enum DesktopDisplayMode: String, Codable, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .focusGroup: return "大目标"
+        case .todos: return "待办"
         case .overview: return "总览"
         case .allExpanded: return "全部"
         }
@@ -536,6 +680,7 @@ enum DesktopDisplayMode: String, Codable, CaseIterable, Identifiable {
     var iconName: String {
         switch self {
         case .focusGroup: return "square.stack.3d.up"
+        case .todos: return "checklist"
         case .overview: return "rectangle.grid.1x2"
         case .allExpanded: return "list.bullet.indent"
         }

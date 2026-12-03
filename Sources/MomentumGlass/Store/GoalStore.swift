@@ -5,6 +5,8 @@ import SwiftUI
 private struct PersistedState: Codable {
     var groups: [GoalGroup]?
     var goals: [GoalItem]
+    var todos: [TodoItem]?
+    var todoCategories: [TodoCategory]?
     var activeGroupID: UUID?
     var activeGoalID: UUID?
     var soundEnabled: Bool?
@@ -23,6 +25,15 @@ private struct PersistedState: Codable {
     var wakeUpReminderEnabled: Bool?
     var smartIdleWaitEnabled: Bool?
     var detachedGroupWindowIDs: [UUID]?
+    var detachTodoWindow: Bool?
+    var detachedTodoIDs: [UUID]?
+    var detachedTodoCategoryIDs: [UUID]?
+}
+
+enum TodoCategoryFilter: Hashable {
+    case all
+    case category(UUID)
+    case uncategorized
 }
 
 struct HeatmapDay: Identifiable {
@@ -40,6 +51,17 @@ final class GoalStore: ObservableObject {
     @Published var goals: [GoalItem] = [] {
         didSet { save() }
     }
+
+    @Published var todos: [TodoItem] = [] {
+        didSet { save() }
+    }
+
+    @Published var todoCategories: [TodoCategory] = [] {
+        didSet { save() }
+    }
+
+    /// 折叠/展开「添加待办」速记框（默认隐藏，保持界面极简清爽）
+    @Published var showTodoQuickAdd: Bool = false
 
     @Published var activeGroupID: UUID? {
         didSet {
@@ -142,19 +164,47 @@ final class GoalStore: ObservableObject {
     @Published var snoozeGoalTitle: String?
     @Published var silentNudgeMessage: String?
 
-    // 「先做 2 分钟」微启动倒计时状态
+    // 「先做 2 分钟」微启动倒计时状态（同时支持目标和待办/子任务）
     @Published var microSprintGoalID: UUID?
+    @Published var microSprintTodoID: UUID?
+    @Published var microSprintSubtaskID: UUID?
     @Published var microSprintGoalTitle: String?
     @Published var microSprintRemainingSeconds: Int = 0
     @Published var microSprintTotalSeconds: Int = 120
     private var microSprintTimer: Timer?
     var onMicroSprintFinished: ((GoalItem) -> Void)?
+    var onTodoMicroSprintFinished: ((TodoItem, TodoSubtask?) -> Void)?
+    var onTodoImmediateReminderRequested: ((TodoItem, TodoSubtask?) -> Void)?
 
     /// 独立弹出到桌面的上位大目标 ID 列表（每个大目标拥有独立的小组件/小胶囊/位置/大小）
     @Published var detachedGroupWindowIDs: [UUID] = [] {
         didSet {
             save()
             onDetachedGroupWindowsChanged?(detachedGroupWindowIDs)
+        }
+    }
+
+    /// 是否独立弹出「今日待办」桌面小组件窗口
+    @Published var detachTodoWindow: Bool = false {
+        didSet {
+            save()
+            onDetachedTodoWindowChanged?(detachTodoWindow)
+        }
+    }
+
+    /// 独立弹出到桌面的单个待办任务 ID 列表（每张任务卡片均可独立成窗 / 小胶囊）
+    @Published var detachedTodoIDs: [UUID] = [] {
+        didSet {
+            save()
+            onDetachedTodoItemWindowsChanged?(detachedTodoIDs)
+        }
+    }
+
+    /// 独立弹出到桌面的待办专属分类 ID 列表（例如把「研究生」待办独立成窗/小胶囊）
+    @Published var detachedTodoCategoryIDs: [UUID] = [] {
+        didSet {
+            save()
+            onDetachedTodoCategoryWindowsChanged?(detachedTodoCategoryIDs)
         }
     }
 
@@ -166,6 +216,9 @@ final class GoalStore: ObservableObject {
     var onDesktopWidgetLayoutChanged: (() -> Void)?
     var onWindowLevelChanged: ((WidgetWindowLevelMode) -> Void)?
     var onDetachedGroupWindowsChanged: (([UUID]) -> Void)?
+    var onDetachedTodoWindowChanged: ((Bool) -> Void)?
+    var onDetachedTodoItemWindowsChanged: (([UUID]) -> Void)?
+    var onDetachedTodoCategoryWindowsChanged: (([UUID]) -> Void)?
 
     private var isLoading = false
 
@@ -676,13 +729,32 @@ final class GoalStore: ObservableObject {
     }
 
     var isMicroSprintActive: Bool {
-        microSprintRemainingSeconds > 0 && microSprintGoalID != nil
+        microSprintRemainingSeconds > 0 && (microSprintGoalID != nil || microSprintTodoID != nil)
     }
 
     func startMicroSprint(for goal: GoalItem, seconds: Int = 120) {
         microSprintTimer?.invalidate()
         microSprintGoalID = goal.id
+        microSprintTodoID = nil
+        microSprintSubtaskID = nil
         microSprintGoalTitle = goal.title
+        microSprintTotalSeconds = max(10, seconds)
+        microSprintRemainingSeconds = max(10, seconds)
+        silentNudgeMessage = nil
+
+        microSprintTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.tickMicroSprint()
+            }
+        }
+    }
+
+    func startTodoMicroSprint(todo: TodoItem, subtask: TodoSubtask? = nil, seconds: Int = 120) {
+        microSprintTimer?.invalidate()
+        microSprintGoalID = nil
+        microSprintTodoID = todo.id
+        microSprintSubtaskID = subtask?.id
+        microSprintGoalTitle = subtask?.title ?? todo.title
         microSprintTotalSeconds = max(10, seconds)
         microSprintRemainingSeconds = max(10, seconds)
         silentNudgeMessage = nil
@@ -699,6 +771,8 @@ final class GoalStore: ObservableObject {
         microSprintTimer = nil
         microSprintRemainingSeconds = 0
         microSprintGoalID = nil
+        microSprintTodoID = nil
+        microSprintSubtaskID = nil
         microSprintGoalTitle = nil
     }
 
@@ -706,7 +780,9 @@ final class GoalStore: ObservableObject {
         if microSprintRemainingSeconds > 1 {
             microSprintRemainingSeconds -= 1
         } else {
-            let finishedID = microSprintGoalID
+            let finishedGoalID = microSprintGoalID
+            let finishedTodoID = microSprintTodoID
+            let finishedSubtaskID = microSprintSubtaskID
             cancelMicroSprint()
             if soundEnabled {
                 SoundEngine.shared.play(for: .stageClear(newLevel: 2), pack: soundPack)
@@ -714,10 +790,420 @@ final class GoalStore: ObservableObject {
             if hapticsEnabled {
                 HapticEngine.trigger(for: .stageClear(newLevel: 2))
             }
-            if let fid = finishedID, let goal = goals.first(where: { $0.id == fid }) {
+            if let fid = finishedGoalID, let goal = goals.first(where: { $0.id == fid }) {
                 onMicroSprintFinished?(goal)
+            } else if let tid = finishedTodoID, let todo = todos.first(where: { $0.id == tid }) {
+                let sub = finishedSubtaskID.flatMap { sid in todo.subtasks.first(where: { $0.id == sid }) }
+                onTodoMicroSprintFinished?(todo, sub)
             }
         }
+    }
+
+    // MARK: - Todo 待办模式（支持快捷子任务 + 智能提醒 + 清零庆祝）
+
+    var activeTodos: [TodoItem] {
+        activeTodos(matching: .all)
+    }
+
+    var completedTodos: [TodoItem] {
+        completedTodos(matching: .all)
+    }
+
+    func activeTodos(matching filter: TodoCategoryFilter) -> [TodoItem] {
+        filteredTodos(matching: filter)
+            .filter { !$0.isCompleted }
+            .sorted { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                return lhs.createdAt < rhs.createdAt
+            }
+    }
+
+    func completedTodos(matching filter: TodoCategoryFilter) -> [TodoItem] {
+        filteredTodos(matching: filter)
+            .filter(\.isCompleted)
+            .sorted { ($0.completedAt ?? $0.createdAt) > ($1.completedAt ?? $1.createdAt) }
+    }
+
+    private func filteredTodos(matching filter: TodoCategoryFilter) -> [TodoItem] {
+        switch filter {
+        case .all:
+            return todos
+        case .category(let cid):
+            return todos.filter { $0.categoryID == cid }
+        case .uncategorized:
+            return todos.filter { $0.categoryID == nil }
+        }
+    }
+
+    /// 统计今日待办完成进度（支持按待办专属分类筛选；有子任务的按子任务步数计）
+    var todoProgressSummary: (done: Int, total: Int, progress: Double, remaining: Int) {
+        todoProgressSummary(matching: .all)
+    }
+
+    func todoProgressSummary(matching filter: TodoCategoryFilter) -> (done: Int, total: Int, progress: Double, remaining: Int) {
+        var done = 0
+        var total = 0
+        for item in filteredTodos(matching: filter) {
+            if item.subtasks.isEmpty {
+                total += 1
+                if item.isCompleted { done += 1 }
+            } else {
+                total += item.subtasks.count
+                done += item.completedSubtaskCount
+            }
+        }
+        let progress = total > 0 ? Double(done) / Double(total) : 0.0
+        return (done, total, progress, max(0, total - done))
+    }
+
+    func todoCategory(for id: UUID?) -> TodoCategory? {
+        guard let id else { return nil }
+        return todoCategories.first(where: { $0.id == id })
+    }
+
+    @discardableResult
+    func addTodoCategory(name: String, theme: GoalTheme? = nil) -> TodoCategory? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let existing = todoCategories.first(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return existing
+        }
+        let used = Set(todoCategories.map(\.theme))
+        let picked = theme
+            ?? GoalTheme.smartOrder.first(where: { !used.contains($0) })
+            ?? GoalTheme.smartOrder[todoCategories.count % GoalTheme.smartOrder.count]
+        let cat = TodoCategory(name: trimmed, theme: picked)
+        todoCategories.append(cat)
+        return cat
+    }
+
+    func deleteTodoCategory(id: UUID) {
+        todoCategories.removeAll { $0.id == id }
+        detachedTodoCategoryIDs.removeAll { $0 == id }
+        for idx in todos.indices where todos[idx].categoryID == id {
+            todos[idx].categoryID = nil
+        }
+    }
+
+    func isTodoCategoryWindowDetached(_ id: UUID) -> Bool {
+        detachedTodoCategoryIDs.contains(id)
+    }
+
+    func toggleDetachedTodoCategoryWindow(_ id: UUID) {
+        if let idx = detachedTodoCategoryIDs.firstIndex(of: id) {
+            detachedTodoCategoryIDs.remove(at: idx)
+        } else if todoCategories.contains(where: { $0.id == id }) {
+            detachedTodoCategoryIDs.append(id)
+        }
+    }
+
+    func setTodoCategory(todoID: UUID, categoryID: UUID?) {
+        guard let idx = todos.firstIndex(where: { $0.id == todoID }) else { return }
+        todos[idx].categoryID = categoryID
+        if let cid = categoryID, let cat = todoCategory(for: cid) {
+            todos[idx].theme = cat.theme
+        }
+    }
+
+    /// 快捷新建待办：支持中文智能日期（如「明天下午3点 交报告」）+ 冒号拆子任务（自动避开 14:30 时间冒号）
+    @discardableResult
+    func addTodo(rawInput: String, theme: GoalTheme? = nil, categoryID: UUID? = nil, explicitRemindAt: Date? = nil) -> TodoItem? {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        var mainRaw = trimmed
+        var parsedSubtasks: [TodoSubtask] = []
+
+        // 寻找用于拆解子任务的冒号（跳过 14:30 这类前后都是数字的时间冒号）
+        if let colonIndex = findSubtaskSeparatorColon(in: trimmed) {
+            let prefix = String(trimmed[..<colonIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let suffix = String(trimmed[trimmed.index(after: colonIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty && !suffix.isEmpty {
+                let parts = suffix
+                    .components(separatedBy: CharacterSet(charactersIn: ",，、;；"))
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if !parts.isEmpty {
+                    mainRaw = prefix
+                    parsedSubtasks = parts.map { part in
+                        if let parsed = SmartDateParser.parse(part) {
+                            return TodoSubtask(title: parsed.cleanedTitle, remindAt: parsed.date)
+                        }
+                        return TodoSubtask(title: part)
+                    }
+                }
+            }
+        }
+
+        var mainTitle = mainRaw
+        var resolvedRemindAt = explicitRemindAt
+        if resolvedRemindAt == nil, let parsed = SmartDateParser.parse(mainRaw) {
+            mainTitle = parsed.cleanedTitle
+            resolvedRemindAt = parsed.date
+        }
+
+        let usedThemes = Set(activeTodos.map(\.theme))
+        let pickedTheme = theme
+            ?? todoCategory(for: categoryID)?.theme
+            ?? GoalTheme.smartOrder.first(where: { !usedThemes.contains($0) })
+            ?? GoalTheme.smartOrder[todos.count % GoalTheme.smartOrder.count]
+
+        let newTodo = TodoItem(
+            title: mainTitle,
+            theme: pickedTheme,
+            categoryID: categoryID,
+            subtasks: parsedSubtasks,
+            remindAt: resolvedRemindAt
+        )
+        todos.append(newTodo)
+        return newTodo
+    }
+
+    private func findSubtaskSeparatorColon(in text: String) -> String.Index? {
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch == ":" || ch == "：" {
+                let prevIsDigit: Bool = idx > text.startIndex && text[text.index(before: idx)].isNumber
+                let nextIdx = text.index(after: idx)
+                let nextIsDigit: Bool = nextIdx < text.endIndex && text[nextIdx].isNumber
+                if !(prevIsDigit && nextIsDigit) {
+                    return idx
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return nil
+    }
+
+    @discardableResult
+    func addSubtask(to todoID: UUID, title: String, remindAt: Date? = nil, smartRemindIdle: Bool = false) -> TodoSubtask? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = todos.firstIndex(where: { $0.id == todoID }) else { return nil }
+
+        var finalTitle = trimmed
+        var finalRemindAt = remindAt
+        if finalRemindAt == nil, let parsed = SmartDateParser.parse(trimmed) {
+            finalTitle = parsed.cleanedTitle
+            finalRemindAt = parsed.date
+        }
+
+        let sub = TodoSubtask(title: finalTitle, remindAt: finalRemindAt, smartRemindIdle: smartRemindIdle)
+        todos[idx].subtasks.append(sub)
+        if todos[idx].isCompleted {
+            todos[idx].isCompleted = false
+            todos[idx].completedAt = nil
+        }
+        onDesktopWidgetLayoutChanged?()
+        return sub
+    }
+
+    func renameTodo(id: UUID, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = todos.firstIndex(where: { $0.id == id }) else { return }
+        todos[idx].title = trimmed
+    }
+
+    func renameSubtask(todoID: UUID, subtaskID: UUID, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let tIdx = todos.firstIndex(where: { $0.id == todoID }),
+              let sIdx = todos[tIdx].subtasks.firstIndex(where: { $0.id == subtaskID }) else { return }
+        todos[tIdx].subtasks[sIdx].title = trimmed
+    }
+
+    func toggleTodo(id: UUID) {
+        guard let idx = todos.firstIndex(where: { $0.id == id }) else { return }
+        let becomingDone = !todos[idx].isCompleted
+        todos[idx].isCompleted = becomingDone
+        todos[idx].completedAt = becomingDone ? Date() : nil
+        if becomingDone {
+            todos[idx].remindAt = nil
+            todos[idx].smartRemindIdle = false
+            for sIdx in todos[idx].subtasks.indices {
+                todos[idx].subtasks[sIdx].isCompleted = true
+                todos[idx].subtasks[sIdx].completedAt = Date()
+                todos[idx].subtasks[sIdx].remindAt = nil
+                todos[idx].subtasks[sIdx].smartRemindIdle = false
+            }
+            triggerTodoCelebration(
+                todo: todos[idx],
+                subtask: nil,
+                allCleared: activeTodos.isEmpty && !todos.isEmpty
+            )
+        } else {
+            if soundEnabled { SoundEngine.shared.playUndo() }
+            if hapticsEnabled { HapticEngine.triggerUndo() }
+        }
+    }
+
+    func toggleSubtask(todoID: UUID, subtaskID: UUID) {
+        guard let tIdx = todos.firstIndex(where: { $0.id == todoID }),
+              let sIdx = todos[tIdx].subtasks.firstIndex(where: { $0.id == subtaskID }) else { return }
+
+        let becomingDone = !todos[tIdx].subtasks[sIdx].isCompleted
+        todos[tIdx].subtasks[sIdx].isCompleted = becomingDone
+        todos[tIdx].subtasks[sIdx].completedAt = becomingDone ? Date() : nil
+
+        if becomingDone {
+            todos[tIdx].subtasks[sIdx].remindAt = nil
+            todos[tIdx].subtasks[sIdx].smartRemindIdle = false
+
+            let sub = todos[tIdx].subtasks[sIdx]
+            let allSubsDone = todos[tIdx].subtasks.allSatisfy(\.isCompleted)
+            if allSubsDone {
+                todos[tIdx].isCompleted = true
+                todos[tIdx].completedAt = Date()
+                todos[tIdx].remindAt = nil
+                todos[tIdx].smartRemindIdle = false
+                triggerTodoCelebration(
+                    todo: todos[tIdx],
+                    subtask: sub,
+                    allCleared: activeTodos.isEmpty && !todos.isEmpty,
+                    parentJustCompleted: true
+                )
+            } else {
+                triggerTodoCelebration(
+                    todo: todos[tIdx],
+                    subtask: sub,
+                    allCleared: false,
+                    parentJustCompleted: false
+                )
+            }
+        } else {
+            if todos[tIdx].isCompleted {
+                todos[tIdx].isCompleted = false
+                todos[tIdx].completedAt = nil
+            }
+            if soundEnabled { SoundEngine.shared.playUndo() }
+            if hapticsEnabled { HapticEngine.triggerUndo() }
+        }
+    }
+
+    func toggleTodoPin(id: UUID) {
+        guard let idx = todos.firstIndex(where: { $0.id == id }) else { return }
+        todos[idx].isPinned.toggle()
+    }
+
+    func deleteTodo(id: UUID) {
+        todos.removeAll { $0.id == id }
+        detachedTodoIDs.removeAll { $0 == id }
+    }
+
+    func isTodoWindowDetached(_ id: UUID) -> Bool {
+        detachedTodoIDs.contains(id)
+    }
+
+    func toggleDetachedTodoItemWindow(_ id: UUID) {
+        if let idx = detachedTodoIDs.firstIndex(of: id) {
+            detachedTodoIDs.remove(at: idx)
+        } else if todos.contains(where: { $0.id == id }) {
+            detachedTodoIDs.append(id)
+        }
+    }
+
+    func deleteSubtask(todoID: UUID, subtaskID: UUID) {
+        guard let tIdx = todos.firstIndex(where: { $0.id == todoID }) else { return }
+        todos[tIdx].subtasks.removeAll { $0.id == subtaskID }
+        if !todos[tIdx].subtasks.isEmpty && todos[tIdx].subtasks.allSatisfy(\.isCompleted) {
+            todos[tIdx].isCompleted = true
+            todos[tIdx].completedAt = Date()
+        }
+        onDesktopWidgetLayoutChanged?()
+    }
+
+    func clearCompletedTodos() {
+        todos.removeAll { $0.isCompleted }
+    }
+
+    func scheduleTodoReminder(todoID: UUID, remindAt: Date?, smartIdle: Bool) {
+        guard let idx = todos.firstIndex(where: { $0.id == todoID }) else { return }
+        todos[idx].remindAt = remindAt
+        todos[idx].smartRemindIdle = smartIdle
+    }
+
+    func scheduleSubtaskReminder(todoID: UUID, subtaskID: UUID, remindAt: Date?, smartIdle: Bool) {
+        guard let tIdx = todos.firstIndex(where: { $0.id == todoID }),
+              let sIdx = todos[tIdx].subtasks.firstIndex(where: { $0.id == subtaskID }) else { return }
+        todos[tIdx].subtasks[sIdx].remindAt = remindAt
+        todos[tIdx].subtasks[sIdx].smartRemindIdle = smartIdle
+    }
+
+    func markTodoReminded(todoID: UUID) {
+        guard let idx = todos.firstIndex(where: { $0.id == todoID }) else { return }
+        todos[idx].remindAt = nil
+        todos[idx].smartRemindIdle = false
+        todos[idx].lastRemindedAt = Date()
+    }
+
+    func markSubtaskReminded(todoID: UUID, subtaskID: UUID) {
+        guard let tIdx = todos.firstIndex(where: { $0.id == todoID }),
+              let sIdx = todos[tIdx].subtasks.firstIndex(where: { $0.id == subtaskID }) else { return }
+        todos[tIdx].subtasks[sIdx].remindAt = nil
+        todos[tIdx].subtasks[sIdx].smartRemindIdle = false
+        todos[tIdx].subtasks[sIdx].lastRemindedAt = Date()
+    }
+
+    func triggerImmediateTodoReminder(todoID: UUID, subtaskID: UUID? = nil) {
+        guard let todo = todos.first(where: { $0.id == todoID }) else { return }
+        let sub = subtaskID.flatMap { sid in todo.subtasks.first(where: { $0.id == sid }) }
+        onTodoImmediateReminderRequested?(todo, sub)
+    }
+
+    private func triggerTodoCelebration(
+        todo: TodoItem,
+        subtask: TodoSubtask?,
+        allCleared: Bool,
+        parentJustCompleted: Bool = true
+    ) {
+        let summary = todoProgressSummary
+        let kind: CelebrationKind
+        let rarity: DropRarity
+        let style: CelebrationVisualStyle
+        let message: String
+
+        if allCleared {
+            kind = .goalCompleted
+            rarity = .legendary
+            style = .fireworkBloom
+            message = "🏆 今日待办全部清零（\(summary.done)/\(summary.total)），太痛快了！"
+        } else if parentJustCompleted {
+            kind = .stageClear(newLevel: max(1, summary.done))
+            rarity = .epic
+            style = Bool.random() ? .fireworkBloom : .auroraSweep
+            message = subtask != nil
+                ? "✨ 「\(todo.title)」全部子任务达成！"
+                : "✓ 已搞定「\(todo.title)」· 今日还剩 \(summary.remaining) 项"
+        } else {
+            let doneCount = todo.completedSubtaskCount
+            let totalCount = max(1, todo.subtasks.count)
+            kind = .increment(stepInStage: doneCount, stageSize: totalCount)
+            rarity = .common
+            style = .confettiBurst
+            let left = todo.remainingSubtaskCount
+            message = left == 1
+                ? "🔥 「\(todo.title)」只差最后 1 个子任务啦！"
+                : "✓ 完成子任务「\(subtask?.title ?? "")」（\(doneCount)/\(totalCount)）"
+        }
+
+        let event = CelebrationEvent(
+            goalID: todo.id,
+            parentGroupID: todo.linkedGroupID,
+            goalTitle: subtask?.title ?? todo.title,
+            delta: 1,
+            newCount: summary.done,
+            targetCount: max(1, summary.total),
+            isUnlimited: false,
+            theme: todo.theme,
+            kind: kind,
+            rarity: rarity,
+            visualStyle: style,
+            isFeverActive: isFeverModeActive,
+            message: message
+        )
+        triggerFeedback(event: event, showToast: false)
     }
 
     var lastActivityDate: Date? {
@@ -945,6 +1431,9 @@ final class GoalStore: ObservableObject {
         }
         onDesktopWidgetLayoutChanged?()
         onDetachedGroupWindowsChanged?(detachedGroupWindowIDs)
+        onDetachedTodoWindowChanged?(detachTodoWindow)
+        onDetachedTodoItemWindowsChanged?(detachedTodoIDs)
+        onDetachedTodoCategoryWindowsChanged?(detachedTodoCategoryIDs)
     }
 
     private func load() {
@@ -956,6 +1445,8 @@ final class GoalStore: ObservableObject {
         }
         self.groups = state.groups ?? []
         self.goals = state.goals
+        self.todos = state.todos ?? []
+        self.todoCategories = state.todoCategories ?? []
         self.activeGroupID = state.activeGroupID
         self.activeGoalID = state.activeGoalID
         self.soundEnabled = state.soundEnabled ?? true
@@ -976,6 +1467,13 @@ final class GoalStore: ObservableObject {
         self.detachedGroupWindowIDs = (state.detachedGroupWindowIDs ?? []).filter { id in
             self.groups.contains(where: { $0.id == id })
         }
+        self.detachTodoWindow = state.detachTodoWindow ?? false
+        self.detachedTodoIDs = (state.detachedTodoIDs ?? []).filter { id in
+            self.todos.contains(where: { $0.id == id })
+        }
+        self.detachedTodoCategoryIDs = (state.detachedTodoCategoryIDs ?? []).filter { id in
+            self.todoCategories.contains(where: { $0.id == id })
+        }
     }
 
     private func save() {
@@ -983,6 +1481,8 @@ final class GoalStore: ObservableObject {
         let state = PersistedState(
             groups: groups,
             goals: goals,
+            todos: todos,
+            todoCategories: todoCategories,
             activeGroupID: activeGroupID,
             activeGoalID: activeGoalID,
             soundEnabled: soundEnabled,
@@ -1000,7 +1500,10 @@ final class GoalStore: ObservableObject {
             reminderPersona: reminderPersona,
             wakeUpReminderEnabled: wakeUpReminderEnabled,
             smartIdleWaitEnabled: smartIdleWaitEnabled,
-            detachedGroupWindowIDs: detachedGroupWindowIDs
+            detachedGroupWindowIDs: detachedGroupWindowIDs,
+            detachTodoWindow: detachTodoWindow,
+            detachedTodoIDs: detachedTodoIDs,
+            detachedTodoCategoryIDs: detachedTodoCategoryIDs
         )
         if let data = try? JSONEncoder().encode(state) {
             try? data.write(to: storageURL, options: .atomic)
